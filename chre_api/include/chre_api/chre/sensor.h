@@ -55,9 +55,11 @@ extern "C" {
 /**
  * Accelerometer.
  *
- * Generates: CHRE_EVENT_SENSOR_ACCELEROMETER_DATA
+ * Generates: CHRE_EVENT_SENSOR_ACCELEROMETER_DATA and
+ *     CHRE_EVENT_SENSOR_ACCELEROMETER_BIAS_INFO
  *
- * @see CHRE_EVENT_SENSOR_ACCELEROMETER_DATA
+ * Note that the ACCELEROMETER_DATA is always the fully calibrated data,
+ * including factory calibration and runtime calibration if available.
  */
 #define CHRE_SENSOR_TYPE_ACCELEROMETER  UINT8_C(1)
 
@@ -89,10 +91,20 @@ extern "C" {
  * Generates: CHRE_EVENT_SENSOR_GYROSCOPE_DATA and
  *     CHRE_EVENT_SENSOR_GYROSCOPE_BIAS_INFO
  *
- * Note that the GYROSCOPE_DATA is always the calibrated data, and not
- * raw data.
+ * Note that the GYROSCOPE_DATA is always the fully calibrated data, including
+ * factory calibration and runtime calibration if available.
  */
 #define CHRE_SENSOR_TYPE_GYROSCOPE  UINT8_C(6)
+
+/**
+ * Uncalibrated gyroscope.
+ *
+ * Generates: CHRE_EVENT_SENSOR_UNCALIBRATED_GYROSCOPE_DATA
+ *
+ * Note that the UNCALIBRATED_GYROSCOPE_DATA must be factory calibrated data,
+ * but not runtime calibrated.
+ */
+#define CHRE_SENSOR_TYPE_UNCALIBRATED_GYROSCOPE  UINT8_C(7)
 
 /**
  * Magnetometer.
@@ -100,10 +112,19 @@ extern "C" {
  * Generates: CHRE_EVENT_SENSOR_GEOMAGNETIC_FIELD_DATA and
  *     CHRE_EVENT_SENSOR_GEOMAGNETIC_FIELD_BIAS_INFO
  *
- * Note that the GEOMAGNETIC_FIELD_DATA is always the calibrated data, and not
- * raw data.
+ * Note that the GEOMAGNETIC_FIELD_DATA is always the fully calibrated data.
  */
 #define CHRE_SENSOR_TYPE_GEOMAGNETIC_FIELD  UINT8_C(8)
+
+/**
+ * Uncalibrated magnetometer.
+ *
+ * Generates: CHRE_EVENT_SENSOR_UNCALIBRATED_GEOMAGNETIC_FIELD_DATA
+ *
+ * Note that the UNCALIBRATED_GEOMAGNETIC_FIELD_DATA must not be runtime
+ * calibrated.
+ */
+#define CHRE_SENSOR_TYPE_UNCALIBRATED_GEOMAGNETIC_FIELD  UINT8_C(9)
 
 /**
  * Barometric pressure sensor.
@@ -116,6 +137,8 @@ extern "C" {
  * Ambient light sensor.
  *
  * Generates: CHRE_EVENT_SENSOR_LIGHT_DATA
+ *
+ * This is an on-change sensor.
  */
 #define CHRE_SENSOR_TYPE_LIGHT  UINT8_C(12)
 
@@ -127,6 +150,37 @@ extern "C" {
  * This is an on-change sensor.
  */
 #define CHRE_SENSOR_TYPE_PROXIMITY  UINT8_C(13)
+
+/**
+ * Uncalibrated accelerometer.
+ *
+ * Generates: CHRE_EVENT_SENSOR_UNCALIBRATED_ACCELEROMETER_DATA
+ *
+ * Note that the UNCALIBRATED_ACCELEROMETER_DATA must be factory calibrated
+ * data, but not runtime calibrated.
+ */
+#define CHRE_SENSOR_TYPE_UNCALIBRATED_ACCELEROMETER  UINT8_C(55)
+
+/**
+ * Accelerometer temperature.
+ *
+ * Generates: CHRE_EVENT_SENSOR_ACCELEROMETER_TEMPERATURE_DATA
+ */
+#define CHRE_SENSOR_TYPE_ACCELEROMETER_TEMPERATURE  UINT8_C(56)
+
+/**
+ * Gyroscope temperature.
+ *
+ * Generates: CHRE_EVENT_SENSOR_GYROSCOPE_TEMPERATURE_DATA
+ */
+#define CHRE_SENSOR_TYPE_GYROSCOPE_TEMPERATURE  UINT8_C(57)
+
+/**
+ * Magnetometer temperature.
+ *
+ * Generates: CHRE_EVENT_SENSOR_GEOMAGNETIC_FIELD_TEMPERATURE_DATA
+ */
+#define CHRE_SENSOR_TYPE_GEOMAGNETIC_FIELD_TEMPERATURE  UINT8_C(58)
 
 /**
  * Base value for all of the data events for sensors.
@@ -145,8 +199,8 @@ extern "C" {
  * The data can be interpreted using the 'x', 'y', and 'z' fields within
  * 'readings', or by the 3D array 'v' (v[0] == x; v[1] == y; v[2] == z).
  *
- * All values are in SI units (m/s^2) and measure the acceleration of the
- * device minus the force of gravity.
+ * All values are in SI units (m/s^2) and measure the acceleration applied to
+ * the device.
  */
 #define CHRE_EVENT_SENSOR_ACCELEROMETER_DATA \
     (CHRE_EVENT_SENSOR_DATA_EVENT_BASE + CHRE_SENSOR_TYPE_ACCELEROMETER)
@@ -221,13 +275,75 @@ extern "C" {
  *       if set to 0, we are far.
  * o 'invalid': If set to 1, this is not a valid reading of this data.
  *
- * As an on-change sensor, there is an event generated upon configuring
+ * As an on-change sensor, there can be an event generated upon configuring
  * this sensor.  This is when we might get an 'invalid' reading.  Thus,
  * this field must be checked on the first event before interpreting 'isNear'.
  */
 #define CHRE_EVENT_SENSOR_PROXIMITY_DATA \
     (CHRE_EVENT_SENSOR_DATA_EVENT_BASE + CHRE_SENSOR_TYPE_PROXIMITY)
 
+/**
+ * nanoappHandleEvent argument: struct chreSensorThreeAxisData
+ *
+ * The data can be interpreted using the 'x', 'y', and 'z' fields within
+ * 'readings', or by the 3D array 'v' (v[0] == x; v[1] == y; v[2] == z).
+ *
+ * All values are in SI units (m/s^2) and measure the acceleration applied to
+ * the device.
+ */
+#define CHRE_EVENT_SENSOR_UNCALIBRATED_ACCELEROMETER_DATA \
+    (CHRE_EVENT_SENSOR_DATA_EVENT_BASE + CHRE_SENSOR_TYPE_UNCALIBRATED_ACCELEROMETER)
+
+/**
+ * nanoappHandleEvent argument: struct chreSensorThreeAxisData
+ *
+ * The data can be interpreted using the 'x', 'y', and 'z' fields within
+ * 'readings', or by the 3D array 'v' (v[0] == x; v[1] == y; v[2] == z).
+ *
+ * All values are in radians/second and measure the rate of rotation
+ * around the X, Y and Z axis.
+ */
+#define CHRE_EVENT_SENSOR_UNCALIBRATED_GYROSCOPE_DATA \
+    (CHRE_EVENT_SENSOR_DATA_EVENT_BASE + CHRE_SENSOR_TYPE_UNCALIBRATED_GYROSCOPE)
+
+/**
+ * nanoappHandleEvent argument: struct chreSensorThreeAxisData
+ *
+ * The data can be interpreted using the 'x', 'y', and 'z' fields within
+ * 'readings', or by the 3D array 'v' (v[0] == x; v[1] == y; v[2] == z).
+ *
+ * All values are in micro-Tesla (uT) and measure the geomagnetic
+ * field in the X, Y and Z axis.
+ */
+#define CHRE_EVENT_SENSOR_UNCALIBRATED_GEOMAGNETIC_FIELD_DATA \
+    (CHRE_EVENT_SENSOR_DATA_EVENT_BASE + CHRE_SENSOR_TYPE_UNCALIBRATED_GEOMAGNETIC_FIELD)
+
+/**
+ * nanoappHandleEvent argument: struct chreSensorFloatData
+ *
+ * The data can be interpreted using the 'temperature' field within 'readings'.
+ * This value is in degrees Celsius.
+ */
+#define CHRE_EVENT_SENSOR_ACCELEROMETER_TEMPERATURE_DATA \
+    (CHRE_EVENT_SENSOR_DATA_EVENT_BASE + CHRE_SENSOR_TYPE_ACCELEROMETER_TEMPERATURE)
+
+/**
+ * nanoappHandleEvent argument: struct chreSensorFloatData
+ *
+ * The data can be interpreted using the 'temperature' field within 'readings'.
+ * This value is in degrees Celsius.
+ */
+#define CHRE_EVENT_SENSOR_GYROSCOPE_TEMPERATURE_DATA \
+    (CHRE_EVENT_SENSOR_DATA_EVENT_BASE + CHRE_SENSOR_TYPE_GYROSCOPE_TEMPERATURE)
+
+/**
+ * nanoappHandleEvent argument: struct chreSensorFloatData
+ *
+ * The data can be interpreted using the 'temperature' field within 'readings'.
+ * This value is in degrees Celsius.
+ */
+#define CHRE_EVENT_SENSOR_GEOMAGNETIC_FIELD_TEMPERATURE_DATA \
+    (CHRE_EVENT_SENSOR_DATA_EVENT_BASE + CHRE_SENSOR_TYPE_GEOMAGNETIC_FIELD_TEMPERATURE)
 
 /**
  * First value for sensor events which are not data from the sensor.
@@ -254,11 +370,24 @@ extern "C" {
  * field within 'readings', or by the 3D array 'bias' (bias[0] == x_bias;
  * bias[1] == y_bias; bias[2] == z_bias).
  *
+ * All values are in SI units (m/s^2) and measure the acceleration applied to
+ * the device.
+ */
+#define CHRE_EVENT_SENSOR_ACCELEROMETER_BIAS_INFO \
+    (CHRE_EVENT_SENSOR_OTHER_EVENTS_BASE + 1)
+
+/**
+ * nanoappHandleEvent argument: struct chreSensorThreeAxisData
+ *
+ * The data can be interpreted using the 'x_bias', 'y_bias', and 'z_bias'
+ * field within 'readings', or by the 3D array 'bias' (bias[0] == x_bias;
+ * bias[1] == y_bias; bias[2] == z_bias).
+ *
  * All values are in radians/second and measure the rate of rotation
  * around the X, Y and Z axis.
  */
 #define CHRE_EVENT_SENSOR_GYROSCOPE_BIAS_INFO \
-    (CHRE_EVENT_SENSOR_OTHER_EVENTS_BASE + 1)
+    (CHRE_EVENT_SENSOR_OTHER_EVENTS_BASE + 2)
 
 /**
  * nanoappHandleEvent argument: struct chreSensorThreeAxisData
@@ -271,7 +400,7 @@ extern "C" {
  * field in the X, Y and Z axis.
  */
 #define CHRE_EVENT_SENSOR_GEOMAGNETIC_FIELD_BIAS_INFO \
-    (CHRE_EVENT_SENSOR_OTHER_EVENTS_BASE + 2)
+    (CHRE_EVENT_SENSOR_OTHER_EVENTS_BASE + 3)
 
 
 #if CHRE_EVENT_SENSOR_GEOMAGNETIC_FIELD_BIAS_INFO > CHRE_EVENT_SENSOR_LAST_EVENT
@@ -289,7 +418,8 @@ extern "C" {
 #define CHRE_SENSOR_LATENCY_ASAP  UINT64_C(0)
 
 /**
- * Special value indicating non-importance of the interval.
+ * Special value indicating non-importance, or non-applicability of the sampling
+ * interval.
  *
  * @see chreSensorConfigure
  * @see chreSensorSamplingStatus
@@ -434,6 +564,20 @@ struct chreSensorInfo {
      */
     uint8_t isOneShot   : 1;
     uint8_t unusedFlags : 6;
+
+    /**
+     * The minimum sampling interval supported by this sensor, in nanoseconds.
+     *
+     * Requests to chreSensorConfigure with a lower interval than this will
+     * fail.  If the sampling interval is not applicable to this sensor, this
+     * will be set to CHRE_SENSOR_INTERVAL_DEFAULT.
+     *
+     * This field will be set to 0 when running on CHRE API versions prior to
+     * v1.1, indicating that the minimum interval is not known.
+     *
+     * @since v1.1
+     */
+    uint64_t minInterval;
 };
 
 /**
@@ -512,10 +656,14 @@ struct chreSensorDataHeader {
  * Data for a sensor which reports on three axes.
  *
  * This is used by CHRE_EVENT_SENSOR_ACCELEROMETER_DATA,
+ * CHRE_EVENT_SENSOR_ACCELEROMETER_BIAS_INFO,
+ * CHRE_EVENT_SENSOR_UNCALIBRATED_ACCELEROMETER_DATA,
  * CHRE_EVENT_SENSOR_GYROSCOPE_DATA,
  * CHRE_EVENT_SENSOR_GYROSCOPE_BIAS_INFO,
- * CHRE_EVENT_SENSOR_GEOMAGNETIC_FIELD_DATA, and
- * CHRE_EVENT_SENSOR_GEOMAGNETIC_FIELD_BIAS_INFO.
+ * CHRE_EVENT_SENSOR_UNCALIBRATED_GYROSCOPE_DATA,
+ * CHRE_EVENT_SENSOR_GEOMAGNETIC_FIELD_DATA,
+ * CHRE_EVENT_SENSOR_GEOMAGNETIC_FIELD_BIAS_INFO, and
+ * CHRE_EVENT_SENSOR_UNCALIBRATED_GEOMAGNETIC_FIELD_DATA.
  */
 struct chreSensorThreeAxisData {
     /**
@@ -566,7 +714,11 @@ struct chreSensorOccurrenceData {
 };
 
 /**
- * CHRE_EVENT_SENSOR_LIGHT_DATA and CHRE_EVENT_SENSOR_PRESSURE_DATA.
+ * This is used by CHRE_EVENT_SENSOR_LIGHT_DATA,
+ * CHRE_EVENT_SENSOR_PRESSURE_DATA,
+ * CHRE_EVENT_SENSOR_ACCELEROMETER_TEMPERATURE_DATA,
+ * CHRE_EVENT_SENSOR_GYROSCOPE_TEMPERATURE_DATA, and
+ * CHRE_EVENT_SENSOR_GEOMAGNETIC_FIELD_TEMPERATURE_DATA.
  */
 struct chreSensorFloatData {
     struct chreSensorDataHeader header;
@@ -574,8 +726,9 @@ struct chreSensorFloatData {
         uint32_t timestampDelta;
         union {
             float value;
-            float light;     //!< Unit: lux
-            float pressure;  //!< Unit: hectopascals (hPa)
+            float light;        //!< Unit: lux
+            float pressure;     //!< Unit: hectopascals (hPa)
+            float temperature;  //!< Unit: degrees Celsius
         };
     } readings[1];
 };
@@ -705,6 +858,9 @@ bool chreGetSensorSamplingStatus(uint32_t sensorHandle,
  *
  * If this sensor's chreSensorInfo has isOneShot set to 1,
  * then the mode must be one of the ONE_SHOT modes, or this method will fail.
+ * The supplied interval and latency must be set to
+ * CHRE_SENSOR_INTERVAL_DEFAULT and CHRE_SENSOR_LATENCY_DEFAULT, respectively,
+ * if the sensor is one-shot, or this method will fail.
  *
  * The CHRE wants to power as few sensors as possible, in keeping with its
  * low power design.  As such, it only turns on sensors when there are clients
@@ -812,4 +968,3 @@ static inline bool chreSensorConfigureModeOnly(
 #endif
 
 #endif  /* _CHRE_SENSOR_H_ */
-
