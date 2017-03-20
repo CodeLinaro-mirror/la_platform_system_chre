@@ -102,6 +102,10 @@ bool EventLoopManager::postEvent(uint16_t eventType, void *eventData,
   return success;
 }
 
+GnssRequestManager& EventLoopManager::getGnssRequestManager() {
+  return mGnssRequestManager;
+}
+
 HostCommsManager& EventLoopManager::getHostCommsManager() {
   return mHostCommsManager;
 }
@@ -112,6 +116,10 @@ SensorRequestManager& EventLoopManager::getSensorRequestManager() {
 
 WifiRequestManager& EventLoopManager::getWifiRequestManager() {
   return mWifiRequestManager;
+}
+
+WwanRequestManager& EventLoopManager::getWwanRequestManager() {
+  return mWwanRequestManager;
 }
 
 }  // namespace chre

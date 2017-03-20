@@ -19,9 +19,11 @@
 
 #include "chre_api/chre/event.h"
 #include "chre/core/event_loop.h"
+#include "chre/core/gnss_request_manager.h"
 #include "chre/core/host_comms_manager.h"
 #include "chre/core/sensor_request_manager.h"
 #include "chre/core/wifi_request_manager.h"
+#include "chre/core/wwan_request_manager.h"
 #include "chre/platform/mutex.h"
 #include "chre/util/dynamic_vector.h"
 #include "chre/util/non_copyable.h"
@@ -37,6 +39,7 @@ enum class SystemCallbackType : uint16_t {
 
   MessageToHostComplete,
   WifiScanMonitorStateChange,
+  WifiRequestScanResponse,
 };
 
 //! The function signature of a system callback mirrors the CHRE event free
@@ -141,6 +144,13 @@ class EventLoopManager : public NonCopyable {
                  uint32_t targetInstanceId = kBroadcastInstanceId);
 
   /**
+   * @return A reference to the GNSS request manager. This allows interacting
+   *         with the platform GNSS subsystem and manages requests from various
+   *         nanoapps.
+   */
+  GnssRequestManager& getGnssRequestManager();
+
+  /**
    * @return A reference to the host communications manager that enables
    *         transferring arbitrary data between the host processor and CHRE.
    */
@@ -160,6 +170,13 @@ class EventLoopManager : public NonCopyable {
    */
   WifiRequestManager& getWifiRequestManager();
 
+  /**
+   * @return A reference to the WWAN request manager. This allows interacting
+   *         with the platform WWAN subsystem and manages requests from various
+   *         nanoapps.
+   */
+  WwanRequestManager& getWwanRequestManager();
+
  private:
   //! The mutex used to ensure that postEvent() completes for all event loops
   //! before another thread can start posting an event. This ensures consistency
@@ -172,6 +189,10 @@ class EventLoopManager : public NonCopyable {
   //! allocate each event loop and manage the pointers to those event loops.
   DynamicVector<UniquePtr<EventLoop>> mEventLoops;
 
+  //! The GnssRequestManager that handles requests for all nanoapps. This
+  //! manages the state of the GNSS subsystem that the runtime subscribes to.
+  GnssRequestManager mGnssRequestManager;
+
   //! Handles communications with the host processor
   HostCommsManager mHostCommsManager;
 
@@ -182,6 +203,10 @@ class EventLoopManager : public NonCopyable {
   //! The WifiRequestManager that handles requests for nanoapps. This manages
   //! the state of the wifi subsystem that the runtime subscribes to.
   WifiRequestManager mWifiRequestManager;
+
+  //! The WwanRequestManager that handles requests for nanoapps. This manages
+  //! the state of the WWAN subsystem that the runtime subscribes to.
+  WwanRequestManager mWwanRequestManager;
 };
 
 //! Provide an alias to the EventLoopManager singleton.

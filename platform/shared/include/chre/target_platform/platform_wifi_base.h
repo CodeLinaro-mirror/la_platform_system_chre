@@ -26,7 +26,7 @@ namespace chre {
  * access the wifi subsystem.
  */
 class PlatformWifiBase {
- public:
+ protected:
   //! The instance of the CHRE PAL API. This will be set to nullptr if the
   //! platform does not supply an implementation.
   const chrePalWifiApi *mWifiApi;

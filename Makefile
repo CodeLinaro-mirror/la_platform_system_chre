@@ -47,16 +47,28 @@ HEXAGON_CFLAGS += -I$(SLPI_PREFIX)/Sensors/common/util/mathtools/inc
 
 # Compiler Flags ###############################################################
 
+# Symbols required by the runtime for conditional compilation.
+COMMON_CFLAGS += -DCHRE_MINIMUM_LOG_LEVEL=CHRE_LOG_LEVEL_DEBUG
+COMMON_CFLAGS += -DNANOAPP_MINIMUM_LOG_LEVEL=CHRE_LOG_LEVEL_DEBUG
+COMMON_CFLAGS += -DCHRE_ASSERTIONS_ENABLED
+
+# Place nanoapps in a namespace.
+COMMON_CFLAGS += -DCHRE_NANOAPP_INTERNAL
+
 # Define CUST_H to allow including the customer header file.
 HEXAGON_CFLAGS += -DCUST_H
 
 # Makefile Includes ############################################################
 
+include apps/apps.mk
+include apps/gnss_world/gnss_world.mk
 include apps/hello_world/hello_world.mk
+include apps/imu_cal/imu_cal.mk
 include apps/message_world/message_world.mk
 include apps/sensor_world/sensor_world.mk
 include apps/timer_world/timer_world.mk
 include apps/wifi_world/wifi_world.mk
+include apps/wwan_world/wwan_world.mk
 include chre_api/chre_api.mk
 include core/core.mk
 include external/external.mk

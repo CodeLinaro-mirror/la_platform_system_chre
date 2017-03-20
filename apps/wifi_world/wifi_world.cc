@@ -14,14 +14,20 @@
  * limitations under the License.
  */
 
-#include "chre.h"
-
+#include <chre.h>
 #include <cinttypes>
 
-#include "chre/platform/log.h"
+#include "chre/util/nanoapp/log.h"
+#include "chre/util/nanoapp/wifi.h"
+
+#define LOG_TAG "[WifiWorld]"
+
+#ifdef CHRE_NANOAPP_INTERNAL
+#include "chre/platform/platform_static_nanoapp_init.h"
 
 namespace chre {
-namespace app {
+namespace {
+#endif  // CHRE_NANOAPP_INTERNAL
 
 //! A dummy cookie to pass into the configure scan monitoring async request.
 const uint32_t kScanMonitoringCookie = 0x1337;
@@ -37,14 +43,14 @@ namespace {
 void handleWifiAsyncResult(const chreAsyncResult *result) {
   if (result->requestType == CHRE_WIFI_REQUEST_TYPE_CONFIGURE_SCAN_MONITOR) {
     if (result->success) {
-      chreLog(CHRE_LOG_INFO, "Successfully requested wifi scan monitoring");
+      LOGI("Successfully requested wifi scan monitoring");
     } else {
-      chreLog(CHRE_LOG_ERROR, "Error requesting wifi scan monitoring with %"
-              PRIu8, result->errorCode);
+      LOGI("Error requesting wifi scan monitoring with %" PRIu8,
+           result->errorCode);
     }
 
     if (result->cookie != &kScanMonitoringCookie) {
-      chreLog(CHRE_LOG_ERROR, "Scan monitoring request cookie mismatch");
+      LOGE("Scan monitoring request cookie mismatch");
     }
   }
 }
@@ -55,14 +61,23 @@ void handleWifiAsyncResult(const chreAsyncResult *result) {
  * @param event a pointer to the details of the wifi scan event.
  */
 void handleWifiScanEvent(const chreWifiScanEvent *event) {
-  // TODO: Log the scan result.
+  for (uint8_t i = 0; i < event->resultCount; i++) {
+    const chreWifiScanResult& result = event->results[i];
+
+    const char *ssidStr = "<non-printable>";
+    if (!validateSsidIsAsciiNullTerminatedStr(result.ssid, result.ssidLen)) {
+      ssidStr = reinterpret_cast<const char *>(result.ssid);
+    }
+
+    // TODO: Log more details here.
+    LOGI("Found network with SSID: %s", ssidStr);
+  }
 }
 
 }  // namespace
 
-bool wifiWorldStart() {
-  chreLog(CHRE_LOG_INFO, "Wifi world app started as instance %" PRIu32,
-      chreGetInstanceId());
+bool nanoappStart() {
+  LOGI("App started as instance %" PRIu32, chreGetInstanceId());
 
   const char *wifiCapabilitiesStr;
   uint32_t wifiCapabilities = chreWifiGetCapabilities();
@@ -84,23 +99,23 @@ bool wifiWorldStart() {
       wifiCapabilitiesStr = "INVALID";
   }
 
-  chreLog(CHRE_LOG_INFO, "Detected WiFi support as: %s (%" PRIu32 ")",
-          wifiCapabilitiesStr, wifiCapabilities);
+  LOGI("Detected WiFi support as: %s (%" PRIu32 ")",
+       wifiCapabilitiesStr, wifiCapabilities);
 
   if (wifiCapabilities & CHRE_WIFI_CAPABILITIES_SCAN_MONITORING) {
     if (chreWifiConfigureScanMonitorAsync(true, &kScanMonitoringCookie)) {
-      chreLog(CHRE_LOG_INFO, "Scan monitor enable request successful");
+      LOGI("Scan monitor enable request successful");
     } else {
-      chreLog(CHRE_LOG_ERROR, "Error sending scan monitoring request");
+      LOGE("Error sending scan monitoring request");
     }
   }
 
   return true;
 }
 
-void wifiWorldHandleEvent(uint32_t senderInstanceId,
-                          uint16_t eventType,
-                          const void *eventData) {
+void nanoappHandleEvent(uint32_t senderInstanceId,
+                        uint16_t eventType,
+                        const void *eventData) {
   switch (eventType) {
     case CHRE_EVENT_WIFI_ASYNC_RESULT:
       handleWifiAsyncResult(static_cast<const chreAsyncResult *>(eventData));
@@ -109,13 +124,18 @@ void wifiWorldHandleEvent(uint32_t senderInstanceId,
       handleWifiScanEvent(static_cast<const chreWifiScanEvent *>(eventData));
       break;
     default:
-      chreLog(CHRE_LOG_ERROR, "Unhandled event type %" PRIu16, eventType);
+      LOGW("Unhandled event type %" PRIu16, eventType);
   }
 }
 
-void wifiWorldStop() {
-  chreLog(CHRE_LOG_INFO, "Wifi world app stopped");
+void nanoappStop() {
+  LOGI("Wifi world app stopped");
 }
 
-}  // namespace app
+#ifdef CHRE_NANOAPP_INTERNAL
+}  // namespace
+
+PLATFORM_STATIC_NANOAPP_INIT(WifiWorld);
+
 }  // namespace chre
+#endif  // CHRE_NANOAPP_INTERNAL
