@@ -18,9 +18,12 @@
 #include <cinttypes>
 
 #include "chre/util/nanoapp/log.h"
+#include "chre/util/time.h"
 #include "chre/util/nanoapp/wifi.h"
 
 #define LOG_TAG "[WifiWorld]"
+
+//#define WIFI_WORLD_VERBOSE_WIFI_RESULT_LOGS
 
 #ifdef CHRE_NANOAPP_INTERNAL
 #include "chre/platform/platform_static_nanoapp_init.h"
@@ -32,7 +35,53 @@ namespace {
 //! A dummy cookie to pass into the configure scan monitoring async request.
 const uint32_t kScanMonitoringCookie = 0x1337;
 
+//! A dummy cookie to pass into request scan async.
+const uint32_t kOnDemandScanCookie = 0xcafe;
+
+//! The interval for on-demand wifi scans.
+const Nanoseconds kWifiScanInterval = Nanoseconds(Seconds(10));
+
+//! A handle for the cyclic timer to request periodic on-demand wifi-scans.
+uint32_t gWifiScanTimerHandle;
+
 namespace {
+
+/**
+ * Logs a CHRE wifi scan result.
+ *
+ * @param result the scan result to log.
+ */
+void logChreWifiResult(const chreWifiScanResult& result) {
+  const char *ssidStr = "<non-printable>";
+  char ssidBuffer[kMaxSsidStrLen];
+  if (result.ssidLen == 0) {
+    ssidStr = "<empty>";
+  } else if (parseSsidToStr(ssidBuffer, kMaxSsidStrLen,
+                            result.ssid, result.ssidLen)) {
+    ssidStr = ssidBuffer;
+  }
+
+  const char *bssidStr = "<non-printable>";
+  char bssidBuffer[kBssidStrLen];
+  if (parseBssidToStr(result.bssid, bssidBuffer, kBssidStrLen)) {
+    bssidStr = bssidBuffer;
+  }
+
+  LOGI("Found network with SSID: %s", ssidStr);
+#ifdef WIFI_WORLD_VERBOSE_WIFI_RESULT_LOGS
+  LOGI("  age (ms): %" PRIu32, result.ageMs);
+  LOGI("  capability info: %" PRIx16, result.capabilityInfo);
+  LOGI("  bssid: %s", bssidStr);
+  LOGI("  flags: %" PRIx8, result.flags);
+  LOGI("  rssi: %" PRId8 "dBm", result.rssi);
+  LOGI("  band: %s (%" PRIu8 ")", parseChreWifiBand(result.band), result.band);
+  LOGI("  primary channel: %" PRIu32, result.primaryChannel);
+  LOGI("  center frequency primary: %" PRIu32, result.centerFreqPrimary);
+  LOGI("  center frequency secondary: %" PRIu32, result.centerFreqSecondary);
+  LOGI("  channel width: %" PRIu8, result.channelWidth);
+  LOGI("  security mode: %" PRIx8, result.securityMode);
+#endif  // WIFI_WORLD_VERBOSE_WIFI_RESULT_LOGS
+}
 
 /**
  * Handles the result of an asynchronous request for a wifi resource.
@@ -52,6 +101,17 @@ void handleWifiAsyncResult(const chreAsyncResult *result) {
     if (result->cookie != &kScanMonitoringCookie) {
       LOGE("Scan monitoring request cookie mismatch");
     }
+  } else if (result->requestType == CHRE_WIFI_REQUEST_TYPE_REQUEST_SCAN) {
+    if (result->success) {
+      LOGI("Successfully requested an on-demand wifi scan");
+    } else {
+      LOGE("Error requesting an on-demand wifi scan with %" PRIu8,
+           result->errorCode);
+    }
+
+    if (result->cookie != &kOnDemandScanCookie) {
+      LOGE("On-demand scan cookie mismatch");
+    }
   }
 }
 
@@ -63,14 +123,25 @@ void handleWifiAsyncResult(const chreAsyncResult *result) {
 void handleWifiScanEvent(const chreWifiScanEvent *event) {
   for (uint8_t i = 0; i < event->resultCount; i++) {
     const chreWifiScanResult& result = event->results[i];
+    logChreWifiResult(result);
+  }
+}
 
-    const char *ssidStr = "<non-printable>";
-    if (!validateSsidIsAsciiNullTerminatedStr(result.ssid, result.ssidLen)) {
-      ssidStr = reinterpret_cast<const char *>(result.ssid);
+/**
+ * Handles a timer event.
+ *
+ * @param eventData The cookie passed to the timer request.
+ */
+void handleTimerEvent(const void *eventData) {
+  const uint32_t *timerHandle = static_cast<const uint32_t *>(eventData);
+  if (*timerHandle == gWifiScanTimerHandle) {
+    if (chreWifiRequestScanAsyncDefault(&kOnDemandScanCookie)) {
+      LOGI("Requested a wifi scan successfully");
+    } else {
+      LOGE("Failed to request a wifi scan");
     }
-
-    // TODO: Log more details here.
-    LOGI("Found network with SSID: %s", ssidStr);
+  } else {
+    LOGE("Received invalid timer handle");
   }
 }
 
@@ -110,6 +181,18 @@ bool nanoappStart() {
     }
   }
 
+  if (wifiCapabilities & CHRE_WIFI_CAPABILITIES_ON_DEMAND_SCAN) {
+    // Schedule a timer to send an active wifi scan.
+    gWifiScanTimerHandle = chreTimerSet(kWifiScanInterval.toRawNanoseconds(),
+                                        &gWifiScanTimerHandle /* data */,
+                                        false /* oneShot */);
+    if (gWifiScanTimerHandle == CHRE_TIMER_INVALID) {
+      LOGE("Failed to set periodic scan timer");
+    } else {
+      LOGI("Set a timer to request periodic WiFi scans");
+    }
+  }
+
   return true;
 }
 
@@ -122,6 +205,9 @@ void nanoappHandleEvent(uint32_t senderInstanceId,
       break;
     case CHRE_EVENT_WIFI_SCAN_RESULT:
       handleWifiScanEvent(static_cast<const chreWifiScanEvent *>(eventData));
+      break;
+    case CHRE_EVENT_TIMER:
+      handleTimerEvent(eventData);
       break;
     default:
       LOGW("Unhandled event type %" PRIu16, eventType);

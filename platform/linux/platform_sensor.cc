@@ -18,6 +18,8 @@
 
 namespace chre {
 
+PlatformSensor::~PlatformSensor() {}
+
 void PlatformSensor::init() {
   // TODO: Implement this. Probably we would open some files provided to mock
   // sensor data. Perhaps from command-line arguemnts.
@@ -47,6 +49,30 @@ bool PlatformSensor::setRequest(const SensorRequest& request) {
 SensorType PlatformSensor::getSensorType() const {
   // TODO: Implement this.
   return SensorType::Unknown;
+}
+
+uint64_t PlatformSensor::getMinInterval() const {
+  // TODO: Implement this.
+  return 0;
+}
+
+const char *PlatformSensor::getSensorName() const {
+  // TODO: Implement this.
+  return "";
+}
+
+PlatformSensor& PlatformSensor::operator=(PlatformSensor&& other) {
+  // TODO: Implement this.
+  return *this;
+}
+
+ChreSensorData *PlatformSensor::getLastEvent() const {
+  // TODO: Implement this.
+  return nullptr;
+}
+
+void PlatformSensor::setLastEvent(const ChreSensorData *event) {
+  // TODO: Implement this.
 }
 
 }  // namespace chre

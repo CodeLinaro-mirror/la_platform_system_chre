@@ -23,6 +23,8 @@ extern "C" {
 
 }  // extern "C"
 
+#include "chre/core/sensor_request.h"
+
 namespace chre {
 
 /**
@@ -40,10 +42,19 @@ class PlatformSensorBase {
 
   //! The calibration type of this sensor. SMGR overloads sensorId and dataType
   //! and allows them to represent both uncalibrated and calibrated sensors.
-  uint8_t calType = 0;
+  uint8_t calType;
 
   //! The name (type and model) of this sensor.
   char sensorName[SNS_SMGR_MAX_SENSOR_NAME_SIZE_V01];
+
+  //! The minimum interval of this sensor.
+  uint64_t minInterval;
+
+  //! The pointer to the sensor's last event.
+  ChreSensorData *lastEvent = nullptr;
+
+  //! The size of the sensor's last event storage.
+  size_t lastEventSize = 0;
 };
 
 }  // namespace chre
