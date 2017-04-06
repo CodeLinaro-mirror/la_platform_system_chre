@@ -28,6 +28,7 @@
 #include "chre/platform/slpi/fastrpc.h"
 #include "chre/util/fixed_size_blocking_queue.h"
 #include "chre/util/macros.h"
+#include "chre/util/unique_ptr.h"
 #include "chre_api/chre/version.h"
 
 using flatbuffers::FlatBufferBuilder;
@@ -38,17 +39,39 @@ namespace {
 
 constexpr size_t kOutboundQueueSize = 32;
 
+//! Used to pass the client ID through the user data pointer in deferCallback
+union HostClientIdCallbackData {
+  uint16_t hostClientId;
+  void *ptr;
+};
+static_assert(sizeof(uint16_t) <= sizeof(void*),
+              "Pointer must at least fit a u16 for passing the host client ID");
+
+struct LoadNanoappCallbackData {
+  uint64_t appId;
+  uint32_t transactionId;
+  uint16_t hostClientId;
+  UniquePtr<Nanoapp> nanoapp = MakeUnique<Nanoapp>();
+};
+
 enum class PendingMessageType {
   Shutdown,
   NanoappMessageToHost,
   HubInfoResponse,
   NanoappListResponse,
+  LoadNanoappResponse,
 };
 
 struct PendingMessage {
-  PendingMessage(PendingMessageType msgType, const void *msgData = nullptr) {
+  PendingMessage(PendingMessageType msgType, uint16_t hostClientId) {
     type = msgType;
-    data.data = msgData;
+    data.hostClientId = hostClientId;
+  }
+
+  PendingMessage(PendingMessageType msgType,
+                 const MessageToHost *msgToHost = nullptr) {
+    type = msgType;
+    data.msgToHost = msgToHost;
   }
 
   PendingMessage(PendingMessageType msgType, FlatBufferBuilder *builder) {
@@ -59,7 +82,7 @@ struct PendingMessage {
   PendingMessageType type;
   union {
     const MessageToHost *msgToHost;
-    const void *data;
+    uint16_t hostClientId;
     FlatBufferBuilder *builder;
   } data;
 };
@@ -78,7 +101,6 @@ int copyToHostBuffer(const FlatBufferBuilder& builder, unsigned char *buffer,
          size, bufferSize);
     result = CHRE_FASTRPC_ERROR;
   } else {
-    LOGD("Copy %zu bytes to buffer @ %p", size, buffer);
     memcpy(buffer, data, size);
     *messageLen = size;
     result = CHRE_FASTRPC_SUCCESS;
@@ -87,10 +109,12 @@ int copyToHostBuffer(const FlatBufferBuilder& builder, unsigned char *buffer,
   return result;
 }
 
-
-void constructNanoappListCallback(uint16_t /*eventType*/, void * /*data*/) {
+void constructNanoappListCallback(uint16_t /*eventType*/, void *deferCbData) {
   constexpr size_t kFixedOverhead = 56;
   constexpr size_t kPerNanoappSize = 16;
+
+  HostClientIdCallbackData clientIdCbData;
+  clientIdCbData.ptr = deferCbData;
 
   // TODO: need to add support for getting apps from multiple event loops
   bool pushed = false;
@@ -125,7 +149,8 @@ void constructNanoappListCallback(uint16_t /*eventType*/, void * /*data*/) {
     // Add a NanoappListEntry to the FlatBuffer for each nanoapp
     CallbackData cbData(*builder, nanoappEntries);
     eventLoop->forEachNanoapp(callback, &cbData);
-    HostProtocolChre::finishNanoappListResponse(*builder, nanoappEntries);
+    HostProtocolChre::finishNanoappListResponse(*builder, nanoappEntries,
+                                                clientIdCbData.hostClientId);
 
     pushed = gOutboundQueue.push(
         PendingMessage(PendingMessageType::NanoappListResponse, builder));
@@ -136,6 +161,33 @@ void constructNanoappListCallback(uint16_t /*eventType*/, void * /*data*/) {
 
   if (!pushed && builder != nullptr) {
     memoryFree(builder);
+  }
+}
+
+void finishLoadingNanoappCallback(uint16_t /*eventType*/, void *data) {
+  UniquePtr<LoadNanoappCallbackData> cbData(
+      static_cast<LoadNanoappCallbackData *>(data));
+
+  EventLoop *eventLoop = getCurrentEventLoop();
+  bool startedSuccessfully = (cbData->nanoapp->isLoaded()) ?
+      eventLoop->startNanoapp(cbData->nanoapp) : false;
+
+  constexpr size_t kInitialBufferSize = 48;
+  auto *builder = memoryAlloc<FlatBufferBuilder>(kInitialBufferSize);
+  if (builder == nullptr) {
+    LOGE("Couldn't allocate memory for load nanoapp response");
+  } else {
+    HostProtocolChre::encodeLoadNanoappResponse(
+        *builder, cbData->hostClientId, cbData->transactionId,
+        startedSuccessfully);
+
+    // TODO: if this fails, ideally we should block for some timeout until
+    // there's space in the queue (like up to 1 second)
+    if (!gOutboundQueue.push(PendingMessage(
+            PendingMessageType::LoadNanoappResponse, builder))) {
+      LOGE("Couldn't push load nanoapp response to outbound queue");
+      memoryFree(builder);
+    }
   }
 }
 
@@ -159,8 +211,8 @@ int generateMessageToHost(const MessageToHost *msgToHost, unsigned char *buffer,
   return result;
 }
 
-int generateHubInfoResponse(unsigned char *buffer, size_t bufferSize,
-                            unsigned int *messageLen) {
+int generateHubInfoResponse(uint16_t hostClientId, unsigned char *buffer,
+                            size_t bufferSize, unsigned int *messageLen) {
   constexpr size_t kInitialBufferSize = 192;
 
   constexpr char kHubName[] = "CHRE on SLPI";
@@ -184,12 +236,12 @@ int generateHubInfoResponse(unsigned char *buffer, size_t bufferSize,
       builder, kHubName, kVendor, kToolchain, kLegacyPlatformVersion,
       kLegacyToolchainVersion, kPeakMips, kStoppedPower, kSleepPower,
       kPeakPower, CHRE_MESSAGE_TO_HOST_MAX_SIZE, chreGetPlatformId(),
-      chreGetVersion());
+      chreGetVersion(), hostClientId);
 
   return copyToHostBuffer(builder, buffer, bufferSize, messageLen);
 }
 
-int generateNanoappListResponse(
+int generateMessageFromBuilder(
     FlatBufferBuilder *builder, unsigned char *buffer, size_t bufferSize,
     unsigned int *messageLen) {
   CHRE_ASSERT(builder != nullptr);
@@ -235,12 +287,14 @@ extern "C" int chre_slpi_get_message_to_host(
         break;
 
       case PendingMessageType::HubInfoResponse:
-        result = generateHubInfoResponse(buffer, bufferSize, messageLen);
+        result = generateHubInfoResponse(pendingMsg.data.hostClientId, buffer,
+                                         bufferSize, messageLen);
         break;
 
       case PendingMessageType::NanoappListResponse:
-        result = generateNanoappListResponse(pendingMsg.data.builder,
-                                             buffer, bufferSize, messageLen);
+      case PendingMessageType::LoadNanoappResponse:
+        result = generateMessageFromBuilder(pendingMsg.data.builder,
+                                            buffer, bufferSize, messageLen);
         break;
 
       default:
@@ -248,6 +302,7 @@ extern "C" int chre_slpi_get_message_to_host(
     }
   }
 
+  LOGD("Returning message to host (result %d length %u)", result, *messageLen);
   return result;
 }
 
@@ -334,15 +389,49 @@ void HostMessageHandlers::handleNanoappMessage(
       appId, messageType, hostEndpoint, messageData, messageDataLen);
 }
 
-void HostMessageHandlers::handleHubInfoRequest() {
+void HostMessageHandlers::handleHubInfoRequest(uint16_t hostClientId) {
   // We generate the response in the context of chre_slpi_get_message_to_host
-  gOutboundQueue.push(PendingMessage(PendingMessageType::HubInfoResponse));
+  LOGD("Got hub info request from client ID %" PRIu16, hostClientId);
+  gOutboundQueue.push(PendingMessage(
+      PendingMessageType::HubInfoResponse, hostClientId));
 }
 
-void HostMessageHandlers::handleNanoappListRequest() {
+void HostMessageHandlers::handleNanoappListRequest(uint16_t hostClientId) {
+  LOGD("Got nanoapp list request from client ID %" PRIu16, hostClientId);
+  HostClientIdCallbackData cbData = {};
+  cbData.hostClientId = hostClientId;
   EventLoopManagerSingleton::get()->deferCallback(
-      SystemCallbackType::NanoappListResponse, nullptr,
+      SystemCallbackType::NanoappListResponse, cbData.ptr,
       constructNanoappListCallback);
+}
+
+void HostMessageHandlers::handleLoadNanoappRequest(
+    uint16_t hostClientId, uint32_t transactionId, uint64_t appId,
+    uint32_t appVersion, uint32_t targetApiVersion, const void *appBinary,
+    size_t appBinaryLen) {
+  auto cbData = MakeUnique<LoadNanoappCallbackData>();
+
+  LOGD("Got load nanoapp request (txnId %" PRIu32 ") for appId 0x%016" PRIx64
+       " version 0x%" PRIx32 " target API version 0x%08" PRIx32 " size %zu",
+       transactionId, appId, appVersion, targetApiVersion, appBinaryLen);
+  if (cbData.isNull() || cbData->nanoapp.isNull()) {
+    LOGE("Couldn't allocate load nanoapp callback data");
+  } else {
+    cbData->transactionId = transactionId;
+    cbData->hostClientId  = hostClientId;
+    cbData->appId = appId;
+
+    // Note that if this fails, we'll generate the error response in
+    // the normal deferred callback
+    cbData->nanoapp->loadFromBuffer(appId, appVersion, appBinary, appBinaryLen);
+    if (!EventLoopManagerSingleton::get()->deferCallback(
+            SystemCallbackType::FinishLoadingNanoapp, cbData.get(),
+            finishLoadingNanoappCallback)) {
+      LOGE("Couldn't post callback to finish loading nanoapp");
+    } else {
+      cbData.release();
+    }
+  }
 }
 
 }  // namespace chre

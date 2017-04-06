@@ -48,6 +48,9 @@ class IChreMessageHandlers {
 
   virtual void handleNanoappListResponse(
       const ::chre::fbs::NanoappListResponseT& response) = 0;
+
+  virtual void handleLoadNanoappResponse(
+      const ::chre::fbs::LoadNanoappResponseT& response) = 0;
 };
 
 /**
@@ -81,12 +84,51 @@ class HostProtocolHost : public ::chre::HostProtocolCommon {
   static void encodeHubInfoRequest(flatbuffers::FlatBufferBuilder& builder);
 
   /**
+   * Encodes a message requesting to load a nanoapp specified by the included
+   * binary payload and metadata.
+   *
+   * @param builder A newly constructed FlatBufferBuilder that will be used to
+   *        construct the message
+   */
+  static void encodeLoadNanoappRequest(
+      flatbuffers::FlatBufferBuilder& builder, uint32_t transactionId,
+      uint64_t appId, uint32_t appVersion, uint32_t targetApiVersion,
+      const std::vector<uint8_t>& nanoappBinary);
+
+  /**
    * Encodes a message requesting the list of loaded nanoapps from CHRE
    *
    * @param builder A newly constructed FlatBufferBuilder that will be used to
    *        construct the message
    */
   static void encodeNanoappListRequest(flatbuffers::FlatBufferBuilder& builder);
+
+  /**
+   * Decodes the host client ID included in the message container
+   *
+   * @param message Buffer containing a complete FlatBuffers CHRE message
+   * @param messageLen Size of the message, in bytes
+   * @param hostClientId Output parameter that will be populated with the client
+   *        ID included in the message on success
+   *
+   * @return true if the host client ID was successfully decoded from the
+   *         message
+   */
+  static bool extractHostClientId(const void *message, size_t messageLen,
+                                  uint16_t *hostClientId);
+
+  /**
+   * Update the host client ID field in the MessageContainer.
+   *
+   * @param message Buffer containing a complete FlatBuffers CHRE message
+   * @param messageLen Size of the message, in bytes
+   * @param hostClientId The value to set the host client ID to
+   *
+   * @return true if the message was verified successfully, and we were able to
+   *         modify the host client ID field
+   */
+  static bool mutateHostClientId(void *message, size_t messageLen,
+                                 uint16_t hostClientId);
 };
 
 }  // namespace chre

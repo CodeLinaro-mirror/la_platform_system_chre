@@ -40,6 +40,8 @@
  * should be fully converted to C++.
  */
 
+#define LOG_NDEBUG 0  // TODO: for initial testing only
+
 #include <ctype.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -50,8 +52,11 @@
 
 #include "chre/platform/slpi/fastrpc.h"
 #include "chre_host/log.h"
+#include "chre_host/host_protocol_host.h"
 #include "chre_host/socket_server.h"
 #include "generated/chre_slpi.h"
+
+using android::chre::HostProtocolHost;
 
 typedef void *(thread_entry_point_f)(void *);
 
@@ -79,7 +84,13 @@ static void log_buffer(const uint8_t *buffer, size_t size) {
   char line_chars[32];
   int offset_chars = 0;
 
-  LOGD("Dumping buffer of size %zu bytes", size);
+  size_t orig_size = size;
+  if (size > 128) {
+    size = 128;
+    LOGV("Dumping first 128 bytes of buffer of size %zu", orig_size);
+  } else {
+    LOGV("Dumping buffer of size %zu bytes", size);
+  }
   for (size_t i = 1; i <= size; ++i) {
     offset += snprintf(&line[offset], sizeof(line) - offset, "%02x ",
                        buffer[i - 1]);
@@ -87,7 +98,7 @@ static void log_buffer(const uint8_t *buffer, size_t size) {
         &line_chars[offset_chars], sizeof(line_chars) - offset_chars,
         "%c", (isprint(buffer[i - 1])) ? buffer[i - 1] : '.');
     if ((i % 8) == 0) {
-      LOGD("  %s\t%s", line, line_chars);
+      LOGV("  %s\t%s", line, line_chars);
       offset = 0;
       offset_chars = 0;
     } else if ((i % 4) == 0) {
@@ -103,7 +114,7 @@ static void log_buffer(const uint8_t *buffer, size_t size) {
       offset += 8;
     }
     *pos = '\0';
-    LOGD("  %s%s%s", line, tabs, line_chars);
+    LOGV("  %s%s%s", line, tabs, line_chars);
   }
 }
 
@@ -131,7 +142,21 @@ static void *chre_message_to_host_thread(void *arg) {
       break;
     } else if (result == CHRE_FASTRPC_SUCCESS && messageLen > 0) {
       log_buffer(messageBuffer, messageLen);
-      server->sendToAllClients(messageBuffer, static_cast<size_t>(messageLen));
+      uint16_t hostClientId;
+      if (!HostProtocolHost::extractHostClientId(messageBuffer, messageLen,
+                                                 &hostClientId)) {
+        LOGW("Failed to extract host client ID from message - sending "
+             "broadcast");
+        hostClientId = chre::kHostClientIdUnspecified;
+      }
+
+      if (hostClientId == chre::kHostClientIdUnspecified) {
+        server->sendToAllClients(messageBuffer,
+                                 static_cast<size_t>(messageLen));
+      } else {
+        server->sendToClientById(messageBuffer,
+                                 static_cast<size_t>(messageLen), hostClientId);
+      }
     }
   }
 
@@ -227,8 +252,7 @@ static bool start_thread(pthread_t *thread_handle,
 
 namespace {
 
-void onMessageReceivedFromClient(uint16_t /*clientId*/, const void *data,
-                                 size_t length) {
+void onMessageReceivedFromClient(uint16_t clientId, void *data, size_t length) {
   constexpr size_t kMaxPayloadSize = 1024 * 1024;  // 1 MiB
 
   // This limitation is due to FastRPC, but there's no case where we should come
@@ -239,6 +263,8 @@ void onMessageReceivedFromClient(uint16_t /*clientId*/, const void *data,
   if (length > kMaxPayloadSize) {
     LOGE("Message too large to pass to SLPI (got %zu, max %zu bytes)", length,
          kMaxPayloadSize);
+  } else if (!HostProtocolHost::mutateHostClientId(data, length, clientId)) {
+    LOGE("Couldn't set host client ID in message container!");
   } else {
     LOGD("Delivering message from host (size %zu)", length);
     log_buffer(static_cast<const uint8_t *>(data), length);

@@ -82,6 +82,23 @@ table NanoappListResponse {
   nanoapps:[NanoappListEntry] (required);
 }
 
+table LoadNanoappRequest {
+  transaction_id:uint;
+
+  app_id:ulong;
+  app_version:uint;
+  target_api_version:uint;
+
+  app_binary:[ubyte] (required);
+}
+
+table LoadNanoappResponse {
+  transaction_id:uint;
+  success:bool;
+
+  // TODO: detailed error code?
+}
+
 /// A union that joins together all possible messages. Note that in FlatBuffers,
 /// unions have an implicit type
 union ChreMessage {
@@ -93,7 +110,14 @@ union ChreMessage {
   NanoappListRequest,
   NanoappListResponse,
 
+  LoadNanoappRequest,
+  LoadNanoappResponse,
+
   // TODO: extend with system-specific messages, e.g. load app command, etc.
+}
+
+struct HostAddress {
+  client_id:ushort;
 }
 
 /// The top-level container that encapsulates all possible messages. Note that
@@ -101,6 +125,14 @@ union ChreMessage {
 /// (root type), so we must wrap it in a table.
 table MessageContainer {
   message:ChreMessage (required);
+
+  /// The originating or destination client ID on the host side, used to direct
+  /// responses only to the client that sent the request. Although initially
+  /// populated by the requesting client, this is enforced to be the correct
+  /// value by the entity guarding access to CHRE.
+  /// This is wrapped in a struct to ensure that it is always included when
+  /// encoding the message, so it can be mutated by the host daemon.
+  host_addr:HostAddress (required);
 }
 
 root_type MessageContainer;
