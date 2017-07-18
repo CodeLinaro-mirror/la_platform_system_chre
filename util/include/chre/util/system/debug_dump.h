@@ -14,14 +14,27 @@
  * limitations under the License.
  */
 
-#include "chre/platform/static_nanoapps.h"
+#ifndef CHRE_UTIL_SYSTEM_DEBUG_DUMP_H_
+#define CHRE_UTIL_SYSTEM_DEBUG_DUMP_H_
+
+#include <cstddef>
+#include <stdarg.h>
 
 namespace chre {
 
-void loadStaticNanoapps(EventLoop *eventLoop) {
-  for (size_t i = 0; i < kStaticNanoappCount; i++) {
-    eventLoop->startNanoapp(*(kStaticNanoappList[i]));
-  }
-}
+/**
+ * Prints a formatted string into a string buffer.
+ *
+ * @param buffer Pointer to the start of the buffer.
+ * @param bufferPos Pointer to buffer position to start the print (in-out).
+ * @param bufferSize Size of the buffer in bytes.
+ * @param formatStr Formatted string.
+ *
+ * @return true if entire log printed, false if overflow or error.
+ */
+bool debugDumpPrint(char *buffer, size_t *bufferPos, size_t bufferSize,
+                    const char *formatStr, ...);
 
 }  // namespace chre
+
+#endif  // CHRE_UTIL_SYSTEM_DEBUG_DUMP_H_

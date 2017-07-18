@@ -34,17 +34,17 @@ HEXAGON_SRCS += platform/shared/host_protocol_common.cc
 HEXAGON_SRCS += platform/shared/memory.cc
 HEXAGON_SRCS += platform/shared/pal_system_api.cc
 HEXAGON_SRCS += platform/shared/platform_gnss.cc
-HEXAGON_SRCS += platform/shared/platform_sensor.cc
 HEXAGON_SRCS += platform/shared/platform_wifi.cc
 HEXAGON_SRCS += platform/shared/platform_wwan.cc
-HEXAGON_SRCS += platform/shared/static_nanoapps.cc
 HEXAGON_SRCS += platform/shared/system_time.cc
+HEXAGON_SRCS += platform/slpi/fatal_error.cc
 HEXAGON_SRCS += platform/slpi/host_link.cc
 HEXAGON_SRCS += platform/slpi/init.cc
+HEXAGON_SRCS += platform/slpi/platform_log.cc
 HEXAGON_SRCS += platform/slpi/platform_nanoapp.cc
 HEXAGON_SRCS += platform/slpi/platform_sensor.cc
 HEXAGON_SRCS += platform/slpi/platform_sensor_util.cc
-HEXAGON_SRCS += platform/slpi/static_nanoapps.cc
+HEXAGON_SRCS += platform/slpi/preloaded_nanoapps.cc
 HEXAGON_SRCS += platform/slpi/system_time.cc
 HEXAGON_SRCS += platform/slpi/system_timer.cc
 
@@ -55,9 +55,10 @@ X86_CFLAGS += -Iplatform/linux/include
 
 # x86-specific Source Files ####################################################
 
-X86_SRCS += platform/linux/event_loop.cc
+X86_SRCS += platform/linux/context.cc
+X86_SRCS += platform/linux/fatal_error.cc
 X86_SRCS += platform/linux/host_link.cc
-X86_SRCS += platform/linux/static_nanoapps.cc
+X86_SRCS += platform/linux/platform_log.cc
 X86_SRCS += platform/linux/system_time.cc
 X86_SRCS += platform/linux/system_timer.cc
 X86_SRCS += platform/linux/platform_nanoapp.cc
@@ -75,10 +76,8 @@ X86_SRCS += platform/shared/pal_wifi_stub.cc
 X86_SRCS += platform/shared/pal_wwan_stub.cc
 X86_SRCS += platform/shared/pal_system_api.cc
 X86_SRCS += platform/shared/platform_gnss.cc
-X86_SRCS += platform/shared/platform_sensor.cc
 X86_SRCS += platform/shared/platform_wifi.cc
 X86_SRCS += platform/shared/platform_wwan.cc
-X86_SRCS += platform/shared/static_nanoapps.cc
 X86_SRCS += platform/shared/system_time.cc
 
 GOOGLE_X86_LINUX_SRCS += platform/linux/init.cc

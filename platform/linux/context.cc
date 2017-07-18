@@ -14,29 +14,13 @@
  * limitations under the License.
  */
 
-#include <cstddef>
-
-#include "chre/apps/apps.h"
-#include "chre/platform/static_nanoapps.h"
-#include "chre/util/macros.h"
+#include "chre/platform/context.h"
 
 namespace chre {
 
-//! The list of static nanoapps to load for the Linux platform.
-__attribute__((weak))
-UniquePtr<Nanoapp> *const kStaticNanoappList[] = {
-  gNanoappGnssWorld,
-  gNanoappHelloWorld,
-  gNanoappImuCal,
-  gNanoappMessageWorld,
-  gNanoappSensorWorld,
-  gNanoappTimerWorld,
-  gNanoappWifiWorld,
-  gNanoappWwanWorld,
-};
-
-//! The size of the static nanoapp list.
-__attribute__((weak))
-const size_t kStaticNanoappCount = ARRAY_SIZE(kStaticNanoappList);
+bool inEventLoopThread() {
+  // TODO: Implement this.
+  return true;
+}
 
 }  // namespace chre

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2016 The Android Open Source Project
+ * Copyright (C) 2017 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,14 +14,22 @@
  * limitations under the License.
  */
 
-#include "chre/platform/platform_sensor.h"
+#ifndef CHRE_UTIL_SCOPE_TIMER_IMPL_H_
+#define CHRE_UTIL_SCOPE_TIMER_IMPL_H_
+
+#include "chre/platform/system_time.h"
 
 namespace chre {
 
-PlatformSensor::PlatformSensor() {}
+ScopeTimer::ScopeTimer(const char *name)
+    : mName(name), mStartTime(SystemTime::getMonotonicTime()) {}
 
-PlatformSensor::PlatformSensor(PlatformSensor&& other) {
-  *this = std::move(other);
+ScopeTimer::~ScopeTimer() {
+  Nanoseconds stopTime = SystemTime::getMonotonicTime();
+  LOGD("ScopeTimer '%s' took %" PRIu64 "ns",
+       mName, (stopTime - mStartTime).toRawNanoseconds());
 }
 
 }  // namespace chre
+
+#endif  // CHRE_UTIL_SCOPE_TIMER_IMPL_H_
