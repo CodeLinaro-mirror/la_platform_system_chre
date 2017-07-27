@@ -19,14 +19,17 @@
 #include "chre/core/event_loop_manager.h"
 #include "chre/core/init.h"
 #include "chre/core/nanoapp.h"
+#include "chre/core/static_nanoapps.h"
 #include "chre/platform/context.h"
 #include "chre/platform/log.h"
-#include "chre/platform/static_nanoapps.h"
+#include "chre/platform/shared/platform_log.h"
 #include "chre/platform/system_timer.h"
 #include "chre/util/time.h"
 
 #include <csignal>
+#include <thread>
 
+using chre::EventLoopManagerSingleton;
 using chre::Milliseconds;
 
 namespace {
@@ -34,22 +37,26 @@ namespace {
 extern "C" void signalHandler(int sig) {
   (void) sig;
   LOGI("Stop request received");
-  chre::getCurrentEventLoop()->stop();
+  EventLoopManagerSingleton::get()->getEventLoop().stop();
 }
 
 }
 
 int main() {
+  chre::PlatformLogSingleton::init();
   chre::init();
 
-  // Construct the event loop and register the signal handler.
-  chre::EventLoop& eventLoop = *chre::getCurrentEventLoop();
+  // Register a signal handler.
   std::signal(SIGINT, signalHandler);
 
   // Load any static nanoapps and start the event loop.
-  chre::loadStaticNanoapps(&eventLoop);
-  eventLoop.run();
+  std::thread chreThread([&]() {
+    chre::loadStaticNanoapps();
+    EventLoopManagerSingleton::get()->getEventLoop().run();
+  });
+  chreThread.join();
 
   chre::deinit();
+  chre::PlatformLogSingleton::deinit();
   return 0;
 }

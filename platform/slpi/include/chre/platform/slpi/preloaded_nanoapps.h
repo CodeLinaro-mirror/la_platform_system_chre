@@ -14,28 +14,23 @@
  * limitations under the License.
  */
 
-#ifndef CHRE_PLATFORM_STATIC_NANOAPPS_H_
-#define CHRE_PLATFORM_STATIC_NANOAPPS_H_
+#ifndef CHRE_PLATFORM_SLPI_PRELOADED_NANOAPPS_H_
+#define CHRE_PLATFORM_SLPI_PRELOADED_NANOAPPS_H_
+
+#include <stdint.h>
 
 #include "chre/core/event_loop.h"
 
 namespace chre {
 
-//! The list of static nanoapps to load.
-extern UniquePtr<Nanoapp> *const kStaticNanoappList[];
-
-//! The number of static nanoapps to load.
-extern const size_t kStaticNanoappCount;
-
 /**
- * Loads the static nanoapps as required for this variant. All nanoapps are
- * loaded into one event loop. Failure to load static nanoapps is considered a
- * FATAL_ERROR.
+ * Loads nanoapps that are standalone .so file (i.e. not static nanoapps), but
+ * are pre-loaded in the system image.
  *
- * @param eventLoop the event loops to load nanoapps into.
+ * @param eventLoop The event loop where these nanoapps should run
  */
-void loadStaticNanoapps(EventLoop *eventLoop);
+void loadPreloadedNanoapps(EventLoop *eventLoop);
 
 }  // namespace chre
 
-#endif  // CHRE_PLATFORM_STATIC_NANOAPPS_H_
+#endif  // CHRE_PLATFORM_SLPI_PRELOADED_NANOAPPS_H_

@@ -22,23 +22,34 @@ extern "C" {
 
 }  // extern "C"
 
+#include "ash/debug.h"
+
 #include "chre/core/event_loop.h"
 #include "chre/core/event_loop_manager.h"
 #include "chre/core/init.h"
-#include "chre/core/nanoapp.h"
+#include "chre/core/static_nanoapps.h"
+#include "chre/platform/fatal_error.h"
 #include "chre/platform/log.h"
 #include "chre/platform/memory.h"
 #include "chre/platform/mutex.h"
-#include "chre/platform/platform_nanoapp.h"
+#include "chre/platform/shared/platform_log.h"
 #include "chre/platform/slpi/fastrpc.h"
-#include "chre/platform/static_nanoapps.h"
+#include "chre/platform/slpi/preloaded_nanoapps.h"
 #include "chre/util/lock_guard.h"
 
 using chre::EventLoop;
+using chre::EventLoopManagerSingleton;
 using chre::LockGuard;
 using chre::Mutex;
+using chre::UniquePtr;
 
 extern "C" int chre_slpi_stop_thread(void);
+
+// Qualcomm-defined function needed to indicate that the CHRE thread may call
+// dlopen() (without it, the thread will deadlock when calling dlopen()). Not in
+// any header file in the SLPI tree or Hexagon SDK (3.0), so declaring here.
+// Returns 0 to indicate success.
+extern "C" int HAP_thread_migrate(qurt_thread_t thread);
 
 namespace {
 
@@ -50,13 +61,14 @@ constexpr size_t kStackSize = (8 * 1024);
 //! @see qurt_thread_attr_set_tcb_partition
 constexpr unsigned char kTcbPartition = 0;
 
+//! The priority to set for the CHRE thread (value between 1-255, with 1 being
+//! the highest).
+//! @see qurt_thread_attr_set_priority
+constexpr unsigned short kThreadPriority = 192;
+
 //! How long we wait (in microseconds) between checks on whether the CHRE thread
 //! has exited after we invoked stop().
 constexpr qurt_timer_duration_t kThreadStatusPollingIntervalUsec = 5000;  // 5ms
-
-//! Pointer to the main CHRE event loop. Modification must only be done while
-//! the CHRE thread is stopped, and while holding gThreadMutex.
-EventLoop *gEventLoop;
 
 //! Buffer to use for the CHRE thread's stack.
 typename std::aligned_storage<kStackSize>::type gStack;
@@ -78,11 +90,14 @@ bool gThreadRunning;
 int gTlsKey;
 bool gTlsKeyValid;
 
-// TODO: We would prefer to just use staitc global C++ constructor/destructor
+// TODO: We would prefer to just use static global C++ constructor/destructor
 // support, but currently, destructors do not seem to get called. These work as
 // a temporary workaround, though.
 __attribute__((constructor))
 void onLoad(void) {
+  // Initialize the platform logging as early as possible.
+  chre::PlatformLogSingleton::init();
+
   gThreadMutex = new(&gThreadMutexStorage) Mutex();
 }
 
@@ -90,6 +105,26 @@ __attribute__((destructor))
 void onUnload(void) {
   gThreadMutex->~Mutex();
   gThreadMutex = nullptr;
+
+  // Defer platform logging deinitialization to as late as possible.
+  chre::PlatformLogSingleton::deinit();
+}
+
+void performDebugDumpCallback(uint16_t /*eventType*/, void *data) {
+  auto *handle = static_cast<const uint32_t *>(data);
+  UniquePtr<char> dump = chre::EventLoopManagerSingleton::get()->debugDump();
+  ashCommitDebugDump(*handle, dump.get(), true /*done*/);
+}
+
+void onDebugDumpRequested(void * /*cookie*/, uint32_t handle) {
+  static uint32_t debugDumpHandle;
+
+  debugDumpHandle = handle;
+  if (!chre::EventLoopManagerSingleton::get()->deferCallback(
+          chre::SystemCallbackType::PerformDebugDump, &debugDumpHandle,
+          performDebugDumpCallback)) {
+    LOGW("Failed to post event to get debug dump");
+  }
 }
 
 /**
@@ -98,17 +133,15 @@ void onUnload(void) {
  * @param data Argument passed to qurt_thread_create()
  */
 void chreThreadEntry(void * /*data*/) {
-  chre::init();
-  gEventLoop = chre::EventLoopManagerSingleton::get()->createEventLoop();
-  if (gEventLoop == nullptr) {
-    LOGE("Failed to create event loop!");
-  } else {
-    loadStaticNanoapps(gEventLoop);
-    gEventLoop->run();
-  }
+  EventLoopManagerSingleton::get()->lateInit();
+  EventLoop *eventLoop = &EventLoopManagerSingleton::get()->getEventLoop();
+  chre::loadStaticNanoapps();
+  loadPreloadedNanoapps(eventLoop);
+  ashRegisterDebugDumpCallback("CHRE", onDebugDumpRequested, nullptr);
+  eventLoop->run();
 
+  ashUnregisterDebugDumpCallback(onDebugDumpRequested);
   chre::deinit();
-  gEventLoop = nullptr;
   gThreadRunning = false;
   LOGD("CHRE thread exiting");
 }
@@ -122,8 +155,8 @@ void onHostProcessTerminated(void * /*data*/) {
 
 namespace chre {
 
-EventLoop *getCurrentEventLoop() {
-  return (qurt_thread_get_id() == gThreadHandle) ? gEventLoop : nullptr;
+bool inEventLoopThread() {
+  return (qurt_thread_get_id() == gThreadHandle);
 }
 
 }  // namespace chre
@@ -141,24 +174,33 @@ extern "C" int chre_slpi_start_thread(void) {
   if (gThreadRunning) {
     LOGE("CHRE thread already running");
   } else {
+    // This must complete before we can receive messages that might result in
+    // posting an event
+    chre::init();
+
     // Human-readable name for the CHRE thread (not const in QuRT API, but they
     // make a copy)
     char threadName[] = "CHRE";
     qurt_thread_attr_t attributes;
 
     qurt_thread_attr_init(&attributes);
+    qurt_thread_attr_set_name(&attributes, threadName);
+    qurt_thread_attr_set_priority(&attributes, kThreadPriority);
     qurt_thread_attr_set_stack_addr(&attributes, &gStack);
     qurt_thread_attr_set_stack_size(&attributes, kStackSize);
-    qurt_thread_attr_set_name(&attributes, threadName);
     qurt_thread_attr_set_tcb_partition(&attributes, kTcbPartition);
 
+    gThreadRunning = true;
+    LOGI("Starting CHRE thread");
     int result = qurt_thread_create(&gThreadHandle, &attributes,
                                     chreThreadEntry, nullptr);
     if (result != QURT_EOK) {
       LOGE("Couldn't create CHRE thread: %d", result);
+      gThreadRunning = false;
+    } else if (HAP_thread_migrate(gThreadHandle) != 0) {
+      FATAL_ERROR("Couldn't migrate thread");
     } else {
       LOGD("Started CHRE thread");
-      gThreadRunning = true;
       fastRpcResult = CHRE_FASTRPC_SUCCESS;
     }
   }
@@ -198,10 +240,18 @@ extern "C" int chre_slpi_stop_thread(void) {
   // started again
   LockGuard<Mutex> lock(*gThreadMutex);
 
-  if (!gThreadRunning || gEventLoop == nullptr) {
+  if (!gThreadRunning) {
     LOGD("Tried to stop CHRE thread, but not running");
   } else {
-    gEventLoop->stop();
+    EventLoopManagerSingleton::get()->getEventLoop().stop();
+    if (gTlsKeyValid) {
+      int ret = qurt_tls_delete_key(gTlsKey);
+      if (ret != QURT_EOK) {
+        // Note: LOGE is not necessarily safe to use after stopping CHRE
+        FARF(ERROR, "Deleting TLS key failed: %d", ret);
+      }
+      gTlsKeyValid = false;
+    }
 
     // Poll until the thread has stopped; note that we can't use
     // qurt_thread_join() here because chreMonitorThread() will already be
@@ -213,19 +263,12 @@ extern "C" int chre_slpi_stop_thread(void) {
     }
     gThreadHandle = 0;
 
-    // TODO: need to figure out the right place to put this, to make sure we're
-    // not trying to post events to an EventLoop that is already stopped, etc.
-    // Becomes even trickier when log messages get routed through the HostLink.
+    // Perform this as late as possible - if we are shutting down because we
+    // detected exit of the host process, FastRPC will unload us once all our
+    // FastRPC calls have returned. Doing this late helps ensure that the call
+    // to chre_slpi_get_message_to_host() stays open until we're done with
+    // cleanup.
     chre::HostLinkBase::shutdown();
-
-    if (gTlsKeyValid) {
-      int ret = qurt_tls_delete_key(gTlsKey);
-      if (ret != QURT_EOK) {
-        // Note: LOGE is not necessarily safe to use after stopping CHRE
-        FARF(ERROR, "Deleting TLS key failed: %d", ret);
-      }
-      gTlsKeyValid = false;
-    }
   }
 
   return CHRE_FASTRPC_SUCCESS;
@@ -264,6 +307,3 @@ extern "C" int chre_slpi_initialize_reverse_monitor(void) {
 
   return (gTlsKeyValid) ? CHRE_FASTRPC_SUCCESS : CHRE_FASTRPC_ERROR;
 }
-
-// TODO: Remove this stub once the symbol is provided.
-extern "C" void __cxa_finalize(void *) {}

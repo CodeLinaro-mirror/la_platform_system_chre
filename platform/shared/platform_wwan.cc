@@ -24,7 +24,15 @@
 
 namespace chre {
 
-PlatformWwan::PlatformWwan() {
+PlatformWwan::~PlatformWwan() {
+  if (mWwanApi != nullptr) {
+    LOGD("Platform WWAN closing");
+    mWwanApi->close();
+    LOGD("Platform WWAN closed");
+  }
+}
+
+void PlatformWwan::init() {
   mWwanApi = chrePalWwanGetApi(CHRE_PAL_WWAN_API_CURRENT_VERSION);
   if (mWwanApi != nullptr) {
     mWwanCallbacks.cellInfoResultCallback =
@@ -39,12 +47,6 @@ PlatformWwan::PlatformWwan() {
   }
 }
 
-PlatformWwan::~PlatformWwan() {
-  if (mWwanApi != nullptr) {
-    mWwanApi->close();
-  }
-}
-
 uint32_t PlatformWwan::getCapabilities() {
   if (mWwanApi != nullptr) {
     return mWwanApi->getCapabilities();
@@ -53,9 +55,24 @@ uint32_t PlatformWwan::getCapabilities() {
   }
 }
 
+bool PlatformWwan::requestCellInfo() {
+  if (mWwanApi != nullptr) {
+    return mWwanApi->requestCellInfo();
+  } else {
+    return false;
+  }
+}
+
+void PlatformWwan::releaseCellInfoResult(chreWwanCellInfoResult *result) {
+  if (mWwanApi != nullptr) {
+    mWwanApi->releaseCellInfoResult(result);
+  }
+}
+
 void PlatformWwanBase::cellInfoResultCallback(
     struct chreWwanCellInfoResult *result) {
-  // TODO: Implement this.
+  EventLoopManagerSingleton::get()->getWwanRequestManager()
+      .handleCellInfoResult(result);
 }
 
 }  // namespace chre

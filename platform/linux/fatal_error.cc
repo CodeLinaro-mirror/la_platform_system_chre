@@ -14,25 +14,15 @@
  * limitations under the License.
  */
 
-#include "chre/platform/context.h"
-#include "chre/core/event_loop_manager.h"
+#include "chre/target_platform/fatal_error.h"
 
-namespace {
-
-chre::EventLoop *gEventLoop = nullptr;
-
-}  // namespace
+#include "chre/platform/shared/platform_log.h"
 
 namespace chre {
 
-EventLoop *getCurrentEventLoop() {
-  if (gEventLoop == nullptr) {
-    gEventLoop = chre::EventLoopManagerSingleton::get()->createEventLoop();
-  }
-
-  // note: on a multi-threaded implementation, we would likely use thread-local
-  // storage here if available, or a map from thread ID --> eventLoop
-  return gEventLoop;
+void preFatalError() {
+  // Flush logs before fatally quitting.
+  chre::PlatformLogSingleton::deinit();
 }
 
 }  // namespace chre

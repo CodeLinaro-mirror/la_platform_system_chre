@@ -14,31 +14,27 @@
  * limitations under the License.
  */
 
-#include <cstddef>
-
 #include "chre/apps/apps.h"
-#include "chre/platform/static_nanoapps.h"
+#include "chre/core/static_nanoapps.h"
 #include "chre/util/macros.h"
 
 namespace chre {
 
-//! The list of static nanoapps to load for the SLPI platform. All nanoapps are
-//! disabled by default, uncomment them as needed for local testing. This is
-//! supplied as a weak symbol so that device builds can override this list.
-__attribute__((weak))
-UniquePtr<Nanoapp> *const kStaticNanoappList[] = {
-//  gNanoappGnssWorld,
-//  gNanoappHelloWorld,
-//  gNanoappImuCal,
-//  gNanoappMessageWorld,
-//  gNanoappSensorWorld,
-//  gNanoappTimerWorld,
-//  gNanoappWifiWorld,
-//  gNanoappWwanWorld,
+//! The default list of static nanoapps to load.
+const StaticNanoappInitFunction kStaticNanoappList[] = {
+  initializeStaticNanoappGnssWorld,
+  initializeStaticNanoappHelloWorld,
+  initializeStaticNanoappImuCal,
+  initializeStaticNanoappMessageWorld,
+  initializeStaticNanoappSensorWorld,
+  initializeStaticNanoappSpammer,
+  initializeStaticNanoappTimerWorld,
+  initializeStaticNanoappUnloadTester,
+  initializeStaticNanoappWifiWorld,
+  initializeStaticNanoappWwanWorld,
 };
 
-//! The size of the static nanoapp list.
-__attribute__((weak))
+//! The size of the default static nanoapp list.
 const size_t kStaticNanoappCount = ARRAY_SIZE(kStaticNanoappList);
 
 }  // namespace chre

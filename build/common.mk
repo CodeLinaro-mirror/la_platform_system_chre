@@ -33,3 +33,6 @@ endif
 # Common Includes
 include $(CHRE_PREFIX)/build/clean.mk
 include $(CHRE_PREFIX)/build/tools_config.mk
+
+# NanoPB Source Generation
+include $(CHRE_PREFIX)/build/nanopb.mk
