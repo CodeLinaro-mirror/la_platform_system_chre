@@ -56,6 +56,9 @@ namespace {
   chreLogNull(format, ##__VA_ARGS__)
 #endif  // NANO_SENSOR_CAL_DBG_ENABLED
 
+// Limits NanoSensorCal gyro notifications to once every minute.
+constexpr uint64_t kNanoSensorCalMessageIntervalNanos = 60e9;
+
 #ifdef SPHERE_FIT_ENABLED
 constexpr size_t kSamplesToAverageForOdrEstimateMag = 10;
 
@@ -320,19 +323,19 @@ void NanoSensorCal::Initialize() {
   // Initializes the gyroscope offset calibration algorithm.
   gyroCalInit(
       &gyro_cal_,
-      1.0e9,                    // min stillness period = 1.0 seconds
+      1.4e9,                    // min stillness period = 1.4 seconds
       1.5e9,                    // max stillness period = 1.5 seconds
       0, 0, 0,                  // initial bias offset calibration
       0,                        // time stamp of initial bias calibration
       0.5e9f,                   // analysis window length = 0.5 seconds
-      1.5e-5f,                  // gyroscope variance threshold [rad/sec]^2
+      3.0e-5f,                  // gyroscope variance threshold [rad/sec]^2
       3.0e-6f,                  // gyroscope confidence delta [rad/sec]^2
-      4.5e-3f,                  // accelerometer variance threshold [m/sec^2]^2
+      9.0e-3f,                  // accelerometer variance threshold [m/sec^2]^2
       9.0e-4f,                  // accelerometer confidence delta [m/sec^2]^2
       5.0f,                     // magnetometer variance threshold [uT]^2
       1.0f,                     // magnetometer confidence delta [uT]^2
       0.95f,                    // stillness threshold [0,1]
-      40.0f * kPi / 180.0f,     // stillness mean variation limit [rad/sec]
+      60.0f * kPi / 180.0f,     // stillness mean variation limit [rad/sec]
       1.5f,   // maximum temperature deviation during stillness [C]
       true);  // gyro calibration enable
 
@@ -342,14 +345,14 @@ void NanoSensorCal::Initialize() {
   overTempCalInit(
       &over_temp_gyro_cal_,
       5,                        // Min num of points to enable model update
-      5000000000,               // Min model update interval [nsec]
+      100000000,                // Min temperature update interval [nsec]
       0.75f,                    // Temperature span of bin method [C]
-      100.0e-3f * kPi / 180.0f, // Model fit tolerance [rad/sec]
+      40.0e-3f * kPi / 180.0f,  // Jump tolerance [rad/sec]
       250.0e-3f * kPi / 180.0f, // Outlier rejection tolerance [rad/sec]
       172800000000000,          // Model data point age limit [nsec]
       250.0e-3f * kPi / 180.0f, // Limit for temp. sensitivity [rad/sec/C]
       8.0f * kPi / 180.0f,      // Limit for model intercept parameter [rad/sec]
-      0.5e-3f * kPi / 180.0f,   // Significant offset change [rad/sec]
+      0.1e-3f * kPi / 180.0f,   // Significant offset change [rad/sec]
       true);                    // Over-temp compensation enable
 #endif  // OVERTEMPCAL_GYRO_ENABLED
 
@@ -1036,29 +1039,34 @@ void NanoSensorCal::NotifyAshGyroCal() {
     NANO_CAL_LOGE("[NanoSensorCal:UPDATE GYRO]",
                   "ASH failed to apply calibration update.");
   } else {
+    const uint64_t timestamp_nanos = chreGetTime();
+    if (timestamp_nanos >=
+        gyro_notification_time_check_ + kNanoSensorCalMessageIntervalNanos) {
+      gyro_notification_time_check_ = timestamp_nanos;
 #ifdef OVERTEMPCAL_GYRO_ENABLED
-    NANO_CAL_LOGD("[NanoSensorCal:UPDATE OTC-GYRO]",
-                  "Offset [rad/sec] | Temp [Celsius]: %.6f, %.6f, %.6f | %.2f",
-                  gyro_cal_params_.offset[0], gyro_cal_params_.offset[1],
-                  gyro_cal_params_.offset[2],
-                  gyro_cal_params_.offsetTempCelsius);
-    NANO_CAL_LOGD("[NanoSensorCal:UPDATE OTC-GYRO]",
-                  "Temp Sensitivity [rad/sec/C]: %.6f, %.6f, %.6f",
-                  gyro_cal_params_.tempSensitivity[0],
-                  gyro_cal_params_.tempSensitivity[1],
-                  gyro_cal_params_.tempSensitivity[2]);
-    NANO_CAL_LOGD("[NanoSensorCal:UPDATE OTC-GYRO]",
-                  "Temp Intercept [rad/sec]: %.6f, %.6f, %.6f",
-                  gyro_cal_params_.tempIntercept[0],
-                  gyro_cal_params_.tempIntercept[1],
-                  gyro_cal_params_.tempIntercept[2]);
+      NANO_CAL_LOGD(
+          "[NanoSensorCal:UPDATE OTC-GYRO]",
+          "Offset [rad/sec] | Temp [Celsius]: %.6f, %.6f, %.6f | %.2f",
+          gyro_cal_params_.offset[0], gyro_cal_params_.offset[1],
+          gyro_cal_params_.offset[2], gyro_cal_params_.offsetTempCelsius);
+      NANO_CAL_LOGD("[NanoSensorCal:UPDATE OTC-GYRO]",
+                    "Temp Sensitivity [rad/sec/C]: %.6f, %.6f, %.6f",
+                    gyro_cal_params_.tempSensitivity[0],
+                    gyro_cal_params_.tempSensitivity[1],
+                    gyro_cal_params_.tempSensitivity[2]);
+      NANO_CAL_LOGD("[NanoSensorCal:UPDATE OTC-GYRO]",
+                    "Temp Intercept [rad/sec]: %.6f, %.6f, %.6f",
+                    gyro_cal_params_.tempIntercept[0],
+                    gyro_cal_params_.tempIntercept[1],
+                    gyro_cal_params_.tempIntercept[2]);
 #else
-    NANO_CAL_LOGD("[NanoSensorCal:UPDATE GYRO]",
-                  "Offset [rad/sec] | Temp [Celsius]: %.6f, %.6f, %.6f | %.2f",
-                  gyro_cal_params_.offset[0], gyro_cal_params_.offset[1],
-                  gyro_cal_params_.offset[2],
-                  gyro_cal_params_.offsetTempCelsius);
+      NANO_CAL_LOGD(
+          "[NanoSensorCal:UPDATE GYRO]",
+          "Offset [rad/sec] | Temp [Celsius]: %.6f, %.6f, %.6f | %.2f",
+          gyro_cal_params_.offset[0], gyro_cal_params_.offset[1],
+          gyro_cal_params_.offset[2], gyro_cal_params_.offsetTempCelsius);
 #endif  // OVERTEMPCAL_GYRO_ENABLED
+    }
   }
 
   // Store the calibration parameters using the ASH API.
