@@ -20,9 +20,9 @@
 #include "chre/platform/assert.h"
 #include "chre/platform/log.h"
 #include "chre/platform/memory.h"
-#include "chre/platform/slpi/memory.h"
 #include "chre/platform/shared/nanoapp_support_lib_dso.h"
-#include "chre/target_platform/power_control_util.h"
+#include "chre/platform/slpi/memory.h"
+#include "chre/platform/slpi/power_control_util.h"
 #include "chre/util/system/debug_dump.h"
 #include "chre_api/chre/version.h"
 
@@ -160,8 +160,7 @@ bool PlatformNanoappBase::isLoaded() const {
 }
 
 bool PlatformNanoappBase::isUimgApp() const {
-  // TODO: Populate a field to check if nanoapp is in uimg
-  return false;
+  return (mAppInfo != nullptr) ? mAppInfo->isTcmNanoapp : false;
 }
 
 void PlatformNanoappBase::closeNanoapp() {
@@ -217,7 +216,9 @@ bool PlatformNanoappBase::openNanoappFromBuffer() {
         mAppInfo = nullptr;
       } else {
         LOGI("Successfully loaded nanoapp: %s (0x%016" PRIx64 ") version 0x%"
-             PRIx32, mAppInfo->name, mAppInfo->appId, mAppInfo->appVersion);
+             PRIx32 " uimg %d system %d", mAppInfo->name, mAppInfo->appId,
+             mAppInfo->appVersion, mAppInfo->isTcmNanoapp,
+             mAppInfo->isSystemNanoapp);
         memoryFreeBigImage(mAppBinary);
         mAppBinary = nullptr;
       }
@@ -247,8 +248,9 @@ bool PlatformNanoappBase::openNanoappFromFile() {
         mAppInfo = nullptr;
       } else {
         LOGI("Successfully loaded nanoapp %s (0x%016" PRIx64 ") version 0x%"
-             PRIx32 " from file %s", mAppInfo->name, mAppInfo->appId,
-             mAppInfo->appVersion, mFilename);
+             PRIx32 " uimg %d system %d from file %s", mAppInfo->name,
+             mAppInfo->appId, mAppInfo->appVersion, mAppInfo->isTcmNanoapp,
+             mAppInfo->isSystemNanoapp, mFilename);
         // Save the app version field in case this app gets disabled and we
         // still get a query request for the version later on. We are OK not
         // knowing the version prior to the first load because we assume that

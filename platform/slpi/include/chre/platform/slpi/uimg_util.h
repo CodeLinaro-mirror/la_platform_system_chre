@@ -14,21 +14,22 @@
  * limitations under the License.
  */
 
-#ifndef CHRE_PLATFORM_POWER_CONTROL_UTIL_H
-#define CHRE_PLATFORM_POWER_CONTROL_UTIL_H
-
-#include "chre/core/event_loop_manager.h"
+#ifndef CHRE_PLATFORM_SLPI_UIMG_UTIL_H_
+#define CHRE_PLATFORM_SLPI_UIMG_UTIL_H_
 
 namespace chre {
 
 /**
- * @return true if the vote succeeds.
+ * @return true if CHRE on micro-image is supported
  */
-inline bool slpiForceBigImage() {
-  return EventLoopManagerSingleton::get()->getEventLoop().
-      getPowerControlManager().votePowerMode(SNS_IMG_MODE_BIG);
+constexpr bool isSlpiUimgSupported() {
+#ifdef CHRE_SLPI_UIMG_ENABLED
+  return true;
+#else
+  return false;
+#endif // CHRE_SLPI_UIMG_ENABLED
 }
 
-} // namespace chre
+}  // namespace chre
 
-#endif // CHRE_PLATFORM_POWER_CONTROL_UTIL_H
+#endif  // CHRE_PLATFORM_SLPI_UIMG_UTIL_H_
