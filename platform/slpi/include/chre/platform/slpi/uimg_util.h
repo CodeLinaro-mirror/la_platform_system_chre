@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2016 The Android Open Source Project
+ * Copyright (C) 2017 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,18 +14,22 @@
  * limitations under the License.
  */
 
-#include "chre/platform/memory.h"
-
-#include <stdlib.h>
+#ifndef CHRE_PLATFORM_SLPI_UIMG_UTIL_H_
+#define CHRE_PLATFORM_SLPI_UIMG_UTIL_H_
 
 namespace chre {
 
-void *memoryAlloc(size_t size) {
-  return malloc(size);
-}
-
-void memoryFree(void *pointer) {
-  free(pointer);
+/**
+ * @return true if CHRE on micro-image is supported
+ */
+constexpr bool isSlpiUimgSupported() {
+#ifdef CHRE_SLPI_UIMG_ENABLED
+  return true;
+#else
+  return false;
+#endif // CHRE_SLPI_UIMG_ENABLED
 }
 
 }  // namespace chre
+
+#endif  // CHRE_PLATFORM_SLPI_UIMG_UTIL_H_

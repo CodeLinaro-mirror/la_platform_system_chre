@@ -16,10 +16,13 @@
 
 #include "chre/platform/platform_nanoapp.h"
 
+#include "chre/core/event_loop_manager.h"
 #include "chre/platform/assert.h"
 #include "chre/platform/log.h"
 #include "chre/platform/memory.h"
 #include "chre/platform/shared/nanoapp_support_lib_dso.h"
+#include "chre/platform/slpi/memory.h"
+#include "chre/platform/slpi/power_control_util.h"
 #include "chre/util/system/debug_dump.h"
 #include "chre_api/chre/version.h"
 
@@ -82,22 +85,34 @@ bool validateAppInfo(uint64_t expectedAppId, uint32_t expectedAppVersion,
 PlatformNanoapp::~PlatformNanoapp() {
   closeNanoapp();
   if (mAppBinary != nullptr) {
-    memoryFree(mAppBinary);
+    memoryFreeBigImage(mAppBinary);
   }
 }
 
 bool PlatformNanoapp::start() {
   // Invoke the start entry point after successfully opening the app
+  if (!isUimgApp()) {
+    slpiForceBigImage();
+  }
+
   return openNanoapp() ? mAppInfo->entryPoints.start() : false;
 }
 
 void PlatformNanoapp::handleEvent(uint32_t senderInstanceId,
                                   uint16_t eventType,
                                   const void *eventData) {
+  if (!isUimgApp()) {
+    slpiForceBigImage();
+  }
+
   mAppInfo->entryPoints.handleEvent(senderInstanceId, eventType, eventData);
 }
 
 void PlatformNanoapp::end() {
+  if (!isUimgApp()) {
+    slpiForceBigImage();
+  }
+
   mAppInfo->entryPoints.end();
   closeNanoapp();
 }
@@ -112,7 +127,7 @@ bool PlatformNanoappBase::loadFromBuffer(uint64_t appId, uint32_t appVersion,
   if (appBinaryLen > kMaxAppSize) {
     LOGE("Rejecting app size %zu above limit %zu", appBinaryLen, kMaxAppSize);
   } else {
-    mAppBinary = memoryAlloc(appBinaryLen);
+    mAppBinary = memoryAllocBigImage(appBinaryLen);
     if (mAppBinary == nullptr) {
       LOGE("Couldn't allocate %zu byte buffer for nanoapp 0x%016" PRIx64,
            appBinaryLen, appId);
@@ -141,7 +156,11 @@ void PlatformNanoappBase::loadStatic(const struct chreNslNanoappInfo *appInfo) {
 }
 
 bool PlatformNanoappBase::isLoaded() const {
-  return (mIsStatic || mAppBinary != nullptr);
+  return (mIsStatic || mAppBinary != nullptr || mDsoHandle != nullptr);
+}
+
+bool PlatformNanoappBase::isUimgApp() const {
+  return (mAppInfo != nullptr) ? mAppInfo->isTcmNanoapp : false;
 }
 
 void PlatformNanoappBase::closeNanoapp() {
@@ -197,7 +216,11 @@ bool PlatformNanoappBase::openNanoappFromBuffer() {
         mAppInfo = nullptr;
       } else {
         LOGI("Successfully loaded nanoapp: %s (0x%016" PRIx64 ") version 0x%"
-             PRIx32, mAppInfo->name, mAppInfo->appId, mAppInfo->appVersion);
+             PRIx32 " uimg %d system %d", mAppInfo->name, mAppInfo->appId,
+             mAppInfo->appVersion, mAppInfo->isTcmNanoapp,
+             mAppInfo->isSystemNanoapp);
+        memoryFreeBigImage(mAppBinary);
+        mAppBinary = nullptr;
       }
     }
   }
@@ -225,8 +248,9 @@ bool PlatformNanoappBase::openNanoappFromFile() {
         mAppInfo = nullptr;
       } else {
         LOGI("Successfully loaded nanoapp %s (0x%016" PRIx64 ") version 0x%"
-             PRIx32 " from file %s", mAppInfo->name, mAppInfo->appId,
-             mAppInfo->appVersion, mFilename);
+             PRIx32 " uimg %d system %d from file %s", mAppInfo->name,
+             mAppInfo->appId, mAppInfo->appVersion, mAppInfo->isTcmNanoapp,
+             mAppInfo->isSystemNanoapp, mFilename);
         // Save the app version field in case this app gets disabled and we
         // still get a query request for the version later on. We are OK not
         // knowing the version prior to the first load because we assume that
