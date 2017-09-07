@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2016 The Android Open Source Project
+ * Copyright (C) 2017 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,24 +14,18 @@
  * limitations under the License.
  */
 
-#ifndef CHRE_PLATFORM_MEMORY_IMPL_H_
-#define CHRE_PLATFORM_MEMORY_IMPL_H_
+#include "chre/platform/memory_manager.h"
 
-#include <new>
-#include <utility>
+#include "chre/util/memory.h"
 
 namespace chre {
 
-template<typename T, typename... Args>
-T *memoryAlloc(Args&&... args) {
-  auto *storage = static_cast<T *>(memoryAlloc(sizeof(T)));
-  if (storage != nullptr) {
-    new(storage) T(std::forward<Args>(args)...);
-  }
+void *MemoryManager::doAlloc(Nanoapp *app, uint32_t bytes) {
+  return chre::memoryAlloc(bytes);
+}
 
-  return storage;
+void MemoryManager::doFree(Nanoapp *app, void *ptr) {
+  chre::memoryFree(ptr);
 }
 
 }  // namespace chre
-
-#endif  // CHRE_PLATFORM_MEMORY_IMPL_H_
