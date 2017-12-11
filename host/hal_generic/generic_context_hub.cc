@@ -180,7 +180,8 @@ Return<Result> GenericContextHub::registerCallback(
         mCallbacks->unlinkToDeath(mDeathRecipient);
       }
       Return<bool> linkReturn = cb->linkToDeath(mDeathRecipient, hubId);
-      if (!linkReturn.withDefault(false)) {
+      bool linkSuccess = linkReturn.isOk() ? static_cast<bool>(linkReturn) : false;
+      if (!linkSuccess) {
         ALOGW("Could not link death recipient to hubId %" PRIu32, hubId);
       }
     }
