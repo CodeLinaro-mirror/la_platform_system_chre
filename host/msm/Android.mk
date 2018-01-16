@@ -15,6 +15,7 @@
 #
 
 ifeq ($(call is-vendor-board-platform,QCOM),true)
+ifeq ($(call is-board-platform-in-list,sdm845 sdm670 msm8996), true)
 
 LOCAL_PATH := $(call my-dir)
 
@@ -53,6 +54,8 @@ LOCAL_SHARED_LIBRARIES := \
     liblog \
     libsdsprpc
 
+
 include $(BUILD_EXECUTABLE)
 
+endif
 endif
