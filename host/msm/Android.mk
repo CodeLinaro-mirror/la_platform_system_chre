@@ -15,7 +15,7 @@
 #
 
 ifeq ($(call is-vendor-board-platform,QCOM),true)
-ifeq ($(call is-board-platform-in-list,sdm845), true)
+ifeq ($(call is-board-platform-in-list,sdm845 msm8996), true)
 
 LOCAL_PATH := $(call my-dir)
 
