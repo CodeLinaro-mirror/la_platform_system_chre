@@ -15,7 +15,7 @@
 #
 
 ifeq ($(call is-vendor-board-platform,QCOM),true)
-ifeq ($(call is-board-platform-in-list,sdm845 msm8996), true)
+ifeq ($(call is-board-platform-in-list,sdm845 sdm670 msm8996), true)
 
 LOCAL_PATH := $(call my-dir)
 
@@ -52,8 +52,13 @@ LOCAL_SHARED_LIBRARIES := \
     libutils \
     libcutils \
     liblog \
-    libsdsprpc
 
+ifeq ($(call is-board-platform-in-list, sdm670), true)
+LOCAL_CFLAGS += -DREMOTE_HANDLE_SPD
+LOCAL_SHARED_LIBRARIES += libadsprpc
+else
+LOCAL_SHARED_LIBRARIES += libsdsprpc
+endif
 
 include $(BUILD_EXECUTABLE)
 
