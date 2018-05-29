@@ -73,14 +73,43 @@ void handleWcdSpiAudioDataEvent(const wcd_spi_audio_data_event_s *event) {
   }
 }
 
+void handleWcdSpiAudioAvailability(uint32_t handle, bool available) {
+  LOGD("WCD SPI audio handle %" PRIu32 " available: %d", handle, available);
+  EventLoopManagerSingleton::get()->getAudioRequestManager()
+      .handleAudioAvailability(handle, available);
+}
+
 }  // anonymous namespace
 
-PlatformAudio::PlatformAudio() {
-  wcd_spi_client_init(handleWcdSpiAudioDataEvent);
-}
+PlatformAudio::PlatformAudio() {}
 
 PlatformAudio::~PlatformAudio() {
   wcd_spi_client_deinit();
+}
+
+void PlatformAudio::init() {
+  wcd_spi_client_init(handleWcdSpiAudioDataEvent,
+                      handleWcdSpiAudioAvailability);
+}
+
+void PlatformAudio::setHandleEnabled(uint32_t handle, bool enabled) {
+  uint32_t lastNumAudioClients = mNumAudioClients;
+
+  if (enabled) {
+    mNumAudioClients++;
+  } else if (mNumAudioClients > 0) {
+    mNumAudioClients--;
+  } else {
+    LOGE("Invalid request to change handle enabled state");
+  }
+
+  if (lastNumAudioClients == 0 && mNumAudioClients > 0) {
+    LOGD("Enabling WCD SLPI");
+    // TODO: Notify the host that audio is enabled.
+  } else if (lastNumAudioClients > 0 && mNumAudioClients == 0) {
+    LOGD("Disabling WCD SLPI");
+    // TODO: Notify the host that audio is disabled.
+  }
 }
 
 bool PlatformAudio::requestAudioDataEvent(uint32_t handle,
@@ -91,11 +120,11 @@ bool PlatformAudio::requestAudioDataEvent(uint32_t handle,
 }
 
 void PlatformAudio::cancelAudioDataEventRequest(uint32_t handle) {
-  // TODO(P1-f3f9a0): Implement this.
+  wcd_spi_client_cancel_audio_data_event(handle);
 }
 
 void PlatformAudio::releaseAudioDataEvent(struct chreAudioDataEvent *event) {
-  // TODO: Notify the platform of this event.
+  wcd_spi_client_release_audio_data_event(event->handle);
   memoryFree(event);
 }
 

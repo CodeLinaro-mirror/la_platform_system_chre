@@ -41,6 +41,12 @@ class AudioRequestManager : public NonCopyable {
   AudioRequestManager();
 
   /**
+   * Initializes the platform-specific audio module. Must be called prior to
+   * invoking any other methods in this class.
+   */
+  void init();
+
+  /**
    * Obtains an audio source from the platform audio implementation.
    *
    * @param handle The audio source to query for.
@@ -79,6 +85,16 @@ class AudioRequestManager : public NonCopyable {
    *        API.
    */
   void handleAudioDataEvent(const struct chreAudioDataEvent *event);
+
+  /**
+   * Handles events from the platform related to whether or not audio is
+   * available.
+   *
+   * @param handle The handle for which audio data availability has changed.
+   * @param available true if requests for audio data will be processed and
+   *        data events posted, false otherwise.
+   */
+  void handleAudioAvailability(uint32_t handle, bool available);
 
   /**
    * A convenience function to convert sample count and sample rate into a time
@@ -149,6 +165,9 @@ class AudioRequestManager : public NonCopyable {
    * disabled it is removed from this list.
    */
   struct AudioRequestList {
+    //! Whether or not the source is available. It is unavailable by default.
+    bool available = false;
+
     //! The request to post the next event to.
     AudioRequest *nextAudioRequest = nullptr;
 
@@ -211,12 +230,40 @@ class AudioRequestManager : public NonCopyable {
   void handleAudioDataEventSync(struct chreAudioDataEvent *event);
 
   /**
+   * Handles audio availability from the platform synchronously. This is
+   * invoked on the CHRE thread through a deferred callback. Refer to
+   * handleAudioAvailability for details on these supplied parameters.
+   */
+  void handleAudioAvailabilitySync(uint32_t handle, bool available);
+
+  /**
    * Iterates the list of outstanding requests for the provided handle and
    * schedules the next request to the platform.
    *
    * @param handle the audio source for which to schedule a request.
    */
   void scheduleNextAudioDataEvent(uint32_t handle);
+
+  /**
+   * Posts CHRE_EVENT_AUDIO_SAMPLING_CHANGE events to all nanoapps subscribed to
+   * the supplied handle.
+   *
+   * @param handle The handle for the audio source that is changing.
+   * @param available true if audio is available for the supplied handle, false
+   *        otherwise.
+   */
+  void postAudioSamplingChangeEvents(uint32_t handle, bool available);
+
+  /**
+   * Posts a CHRE_EVENT_AUDIO_SAMPLING_CHANGE event to the specified nanoapp.
+   *
+   * @param instanceId The instance ID of the nanoapp to post to.
+   * @param handle The handle for the audio source that is changing.
+   * @param available true if audio is available for the supplied handle, false
+   *        otherwise.
+   */
+  void postAudioSamplingChangeEvent(uint32_t instanceId, uint32_t handle,
+                                    bool available);
 
   /**
    * Posts the provided audio data event to a nanoapp with the given instance ID
