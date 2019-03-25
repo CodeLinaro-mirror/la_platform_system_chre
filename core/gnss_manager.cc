@@ -144,10 +144,6 @@ bool GnssSession::configure(
   bool hasRequest = nanoappHasRequest(instanceId, &requestIndex);
   if (!mStateTransitions.empty()) {
     success = addRequestToQueue(instanceId, enable, minInterval, cookie);
-  } else if (isInRequestedState(enable, minInterval, hasRequest)) {
-    success = postAsyncResultEvent(
-        instanceId, true /* success */, enable, minInterval, CHRE_ERROR_NONE,
-        cookie);
   } else if (stateTransitionIsRequired(enable, minInterval, hasRequest,
                                        requestIndex)) {
     success = addRequestToQueue(instanceId, enable, minInterval, cookie);
@@ -160,7 +156,9 @@ bool GnssSession::configure(
       }
     }
   } else {
-    CHRE_ASSERT_LOG(false, "Invalid GNSS session configuration");
+    success = postAsyncResultEvent(
+        instanceId, true /* success */, enable, minInterval, CHRE_ERROR_NONE,
+        cookie);
   }
 
   return success;
@@ -202,16 +200,6 @@ bool GnssSession::addRequestToQueue(
 
 bool GnssSession::isEnabled() const {
   return !mRequests.empty();
-}
-
-bool GnssSession::isInRequestedState(
-    bool requestedState, Milliseconds minInterval, bool nanoappHasRequest)
-    const {
-  bool inTargetState = (requestedState == isEnabled());
-  bool meetsMinInterval = (minInterval >= mCurrentInterval);
-  bool hasMoreThanOneRequest = (mRequests.size() > 1);
-  return ((inTargetState && (!requestedState || meetsMinInterval))
-      || (!requestedState && (!nanoappHasRequest || hasMoreThanOneRequest)));
 }
 
 bool GnssSession::stateTransitionIsRequired(
@@ -279,17 +267,12 @@ bool GnssSession::updateRequests(
           nanoapp->registerForBroadcastEvent(mReportEventType);
         }
       }
-    } else {
-      if (!hasExistingRequest) {
-        success = false;
-        LOGE("Received a GNSS session state change for a non-existent nanoapp");
-      } else {
-        // The session was successfully disabled for a previously enabled
-        // nanoapp. Remove it from the list of requests.
-        mRequests.erase(requestIndex);
-        nanoapp->unregisterForBroadcastEvent(mReportEventType);
-      }
-    }
+    } else if (hasExistingRequest) {
+      // The session was successfully disabled for a previously enabled
+      // nanoapp. Remove it from the list of requests.
+      mRequests.erase(requestIndex);
+      nanoapp->unregisterForBroadcastEvent(mReportEventType);
+    } // else disabling an inactive request, treat as success per CHRE API
   }
 
   return success;
@@ -378,7 +361,7 @@ void GnssSession::handleStatusChangeSync(bool enabled, uint8_t errorCode) {
       postAsyncResultEventFatal(
           stateTransition.nanoappInstanceId, true /* success */,
           stateTransition.enable, stateTransition.minInterval,
-          errorCode, stateTransition.cookie);
+          CHRE_ERROR_NONE, stateTransition.cookie);
       mStateTransitions.pop();
     }
   }
