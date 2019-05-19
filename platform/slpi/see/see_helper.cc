@@ -101,6 +101,7 @@ struct SeeDataArg {
   size_t totalSamples;
   UniquePtr<uint8_t> event;
   UniquePtr<SeeHelperCallbackInterface::SamplingStatusData> status;
+  UniquePtr<struct chreSensorThreeAxisData> bias;
   SensorType sensorType;
   bool isHostWakeSuspendEvent;
   bool isHostAwake;
@@ -999,6 +1000,31 @@ bool decodeSnsStdSensorProtoEvent(pb_istream_t *stream, const pb_field_t *field,
   return success;
 }
 
+/**
+ * Helper function to convert sns_std_sensor_sample_status to
+ * CHRE_SENSOR_ACCURACY_* values.
+ *
+ * @param status the SEE sensor sample status
+ *
+ * @return the corresponding CHRE_SENSOR_ACCURACY_* value,
+ * CHRE_SENSOR_ACCURACY_UNKNOWN if invalid
+ */
+uint8_t getChreSensorAccuracyFromSeeSampleStatus(
+    sns_std_sensor_sample_status status) {
+  switch (status) {
+    case SNS_STD_SENSOR_SAMPLE_STATUS_UNRELIABLE:
+      return CHRE_SENSOR_ACCURACY_UNRELIABLE;
+    case SNS_STD_SENSOR_SAMPLE_STATUS_ACCURACY_LOW:
+      return CHRE_SENSOR_ACCURACY_LOW;
+    case SNS_STD_SENSOR_SAMPLE_STATUS_ACCURACY_MEDIUM:
+      return CHRE_SENSOR_ACCURACY_MEDIUM;
+    case SNS_STD_SENSOR_SAMPLE_STATUS_ACCURACY_HIGH:
+      return CHRE_SENSOR_ACCURACY_HIGH;
+    default:
+      return CHRE_SENSOR_ACCURACY_UNKNOWN;
+  }
+}
+
 bool decodeSnsCalEvent(pb_istream_t *stream, const pb_field_t *field,
                        void **arg) {
   SeeFloatArg offset = {};
@@ -1023,11 +1049,19 @@ bool decodeSnsCalEvent(pb_istream_t *stream, const pb_field_t *field,
     bool hasBias = (offset.index == 3);
     bool hasScale = (scale.index == 3);
     bool hasMatrix = (matrix.index == 9);
-    uint8_t accuracy = static_cast<uint8_t>(event.status);
+    uint8_t accuracy = getChreSensorAccuracyFromSeeSampleStatus(event.status);
 
     calHelper->updateCalibration(
         info->suid, hasBias, offset.val, hasScale, scale.val,
-        hasMatrix, matrix.val, accuracy);
+        hasMatrix, matrix.val, accuracy, info->data->timeNs);
+
+    SensorType sensorType = calHelper->getSensorTypeFromSuid(info->suid);
+    auto biasData = MakeUniqueZeroFill<struct chreSensorThreeAxisData>();
+    if (biasData.isNull()) {
+      LOG_OOM();
+    } else if (calHelper->getBias(sensorType, biasData.get())) {
+      info->data->bias = std::move(biasData);
+    }
   }
   return success;
 }
@@ -1501,12 +1535,18 @@ void SeeHelper::handleSnsClientEventMsg(
         mWaitingOnInd = false;
         mCond.notify_one();
       } else {
+        if (data->info.msgId == SNS_STD_MSGID_SNS_STD_FLUSH_EVENT) {
+          mCbIf->onFlushCompleteEvent(data->info.data->sensorType);
+        }
         if (data->info.data->isHostWakeSuspendEvent) {
           mCbIf->onHostWakeSuspendEvent(data->info.data->isHostAwake);
         }
         if (!data->info.data->event.isNull()) {
           mCbIf->onSensorDataEvent(
               data->info.data->sensorType, std::move(data->info.data->event));
+        }
+        if (!data->info.data->bias.isNull()) {
+          mCbIf->onSensorBiasEvent(std::move(data->info.data->bias));
         }
         if (!data->info.data->status.isNull()) {
           if (data->info.data->sensorType == SensorType::Unknown) {
@@ -1632,32 +1672,49 @@ bool SeeHelper::makeRequest(const SeeSensorRequest& request) {
     UniquePtr<pb_byte_t> msg;
     size_t msgLen = 0;
 
+    bool encodeSuccess = true;
     if (!request.enable) {
       // An empty message
       msgId = SNS_CLIENT_MSGID_SNS_CLIENT_DISABLE_REQ;
-      success = true;
     } else if (sensorTypeIsContinuous(request.sensorType)) {
       if (suidsMatch(sensorInfo->suid, mResamplerSuid.value())) {
         msgId = SNS_RESAMPLER_MSGID_SNS_RESAMPLER_CONFIG;
-        success = encodeSnsResamplerConfig(
+        encodeSuccess = encodeSnsResamplerConfig(
             request, sensorInfo->physicalSuid, &msg, &msgLen);
       } else {
         msgId = SNS_STD_SENSOR_MSGID_SNS_STD_SENSOR_CONFIG;
-        success = encodeSnsStdSensorConfig(request, &msg, &msgLen);
+        encodeSuccess = encodeSnsStdSensorConfig(request, &msg, &msgLen);
       }
     } else {
       msgId = SNS_STD_SENSOR_MSGID_SNS_STD_ON_CHANGE_CONFIG;
       // No sample rate needed to configure on-change or one-shot sensors.
-      success = true;
     }
 
-    if (success) {
+    if (encodeSuccess) {
       success = sendReq(sensorInfo->client, sensorInfo->suid,
                         nullptr /* syncData */, nullptr /* syncDataType */,
                         msgId, msg.get(), msgLen,
                         true /* batchValid */, request.batchPeriodUs,
                         request.passive, false /* waitForIndication */);
     }
+  }
+  return success;
+}
+
+bool SeeHelper::flush(SensorType sensorType) {
+  bool success = false;
+
+  const SensorInfo *sensorInfo = getSensorInfo(sensorType);
+  if (sensorInfo == nullptr) {
+    LOGE("SensorType %" PRIu8 " hasn't been registered",
+         static_cast<uint8_t>(sensorType));
+  } else {
+    uint32_t msgId = SNS_STD_MSGID_SNS_STD_FLUSH_REQ;
+    success = sendReq(sensorInfo->client, sensorInfo->suid,
+                      nullptr /* syncData */, nullptr /* syncDataType */,
+                      msgId, nullptr /* msg */, 0 /* msgLen */,
+                      false /* batchValid */, 0 /* batchPeriodUs */,
+                      false /* passive */, false /* waitForIndication */);
   }
   return success;
 }
