@@ -57,6 +57,15 @@ bool PlatformSensorTypeHelpers::getVendorSensorBiasEventType(
 #endif
 }
 
+size_t PlatformSensorTypeHelpers::getVendorSensorLastEventSize(
+    uint8_t sensorType) {
+#ifdef CHREX_SENSOR_SUPPORT
+  return extension::vendorGetLastEventSize(sensorType);
+#else
+  return 0;
+#endif
+}
+
 const char *PlatformSensorTypeHelpers::getVendorSensorTypeName(
     uint8_t sensorType) {
 #ifdef CHREX_SENSOR_SUPPORT
@@ -81,10 +90,20 @@ const char *PlatformSensorTypeHelpers::getVendorSensorTypeName(
       return "Vendor Type 7";
     case CHRE_VENDOR_SENSOR_TYPE(8):
       return "Vendor Type 8";
+    case CHRE_VENDOR_SENSOR_TYPE(9):
+      return "Vendor Type 9";
     default:
       CHRE_ASSERT(false);
       return "";
   }
+#endif
+}
+
+void PlatformSensorTypeHelpers::getVendorLastSample(uint8_t sensorType,
+                                                    const ChreSensorData *event,
+                                                    ChreSensorData *lastEvent) {
+#ifdef CHREX_SENSOR_SUPPORT
+  extension::vendorGetLastSample(sensorType, event, lastEvent);
 #endif
 }
 
