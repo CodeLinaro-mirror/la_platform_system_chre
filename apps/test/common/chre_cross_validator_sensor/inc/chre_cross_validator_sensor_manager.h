@@ -20,16 +20,16 @@
 #include <chre.h>
 #include <pb_encode.h>
 
-#include "chre_cross_validation.nanopb.h"
+#include "chre_cross_validation_sensor.nanopb.h"
 
 #include "chre/util/optional.h"
 #include "chre/util/singleton.h"
 
 namespace chre {
 
-namespace cross_validator {
+namespace cross_validator_sensor {
 
-// TODO(b/146052784): Break up the Manager class into more fine-grained classes
+// TODO(b/154271551): Break up the Manager class into more fine-grained classes
 // to avoid it becoming to complex.
 
 /**
@@ -79,15 +79,19 @@ class Manager {
     // The host endpoint which is read from the start message and used when
     // sending data back to AP.
     uint16_t hostEndpoint = CHRE_HOST_ENDPOINT_BROADCAST;
+    // The sensor for this validation uses continuous reporting mode.
+    bool isContinuous;
 
     CrossValidatorState(CrossValidatorType crossValidatorTypeIn,
                         uint8_t sensorTypeIn, uint32_t sensorHandleIn,
-                        uint64_t timeStartIn, uint16_t hostEndpointIn)
+                        uint64_t timeStartIn, uint16_t hostEndpointIn,
+                        bool isContinuousIn)
         : crossValidatorType(crossValidatorTypeIn),
           sensorType(sensorTypeIn),
           sensorHandle(sensorHandleIn),
           timeStart(timeStartIn),
-          hostEndpoint(hostEndpointIn) {}
+          hostEndpoint(hostEndpointIn),
+          isContinuous(isContinuousIn) {}
   };
 
   //! The current state of the nanoapp.
@@ -103,7 +107,7 @@ class Manager {
    *
    * @return The SensorDatapoint proto message.
    */
-  static chre_cross_validation_SensorDatapoint makeDatapoint(
+  static chre_cross_validation_sensor_SensorDatapoint makeDatapoint(
       bool (*encodeFunc)(pb_ostream_t *, const pb_field_t *, void *const *),
       const void *sampleDataFromChre, uint64_t currentTimestamp);
 
@@ -145,6 +149,18 @@ class Manager {
                                           void *const *arg);
 
   /**
+   * Encodes the datapoints into a SensorData message.
+   *
+   * @param stream The stream to write to.
+   * @param field The field to write to (unused).
+   * @param arg The data passed in order to write to the stream.
+   * @return true if successful.
+   */
+  static bool encodeProximitySensorDatapoints(pb_ostream_t *stream,
+                                              const pb_field_t * /*field*/,
+                                              void *const *arg);
+
+  /**
    * Encodes a single float value into values list of SensorDatapoint object.
    *
    * @param stream The stream to write to.
@@ -157,6 +173,20 @@ class Manager {
                                               void *const *arg);
 
   /**
+   * Encodes a single promximity value into values list of SensorDatapoint
+   * object, converting the isNear property into 5.0 (false) or 0.0 (true) in
+   * the process.
+   *
+   * @param stream The stream to write to.
+   * @param field The field to write to (unused).
+   * @param arg The data passed in order to write to the stream.
+   * @return true if successful.
+   */
+  static bool encodeProximitySensorDatapointValue(pb_ostream_t *stream,
+                                                  const pb_field_t * /*field*/,
+                                                  void *const *arg);
+
+  /**
    * Handle a start sensor message.
    *
    * @param startSensorCommand The StartSensorCommand proto message received.
@@ -164,7 +194,8 @@ class Manager {
    * @return true if successful.
    */
   bool handleStartSensorMessage(
-      const chre_cross_validation_StartSensorCommand &startSensorCommand);
+      const chre_cross_validation_sensor_StartSensorCommand
+          &startSensorCommand);
 
   /**
    * @param header The sensor data header from CHRE sensor data event.
@@ -196,18 +227,28 @@ class Manager {
    * @return The Data proto message that is ready to be sent to host with three
    * axis data.
    */
-  chre_cross_validation_Data makeSensorThreeAxisData(
+  chre_cross_validation_sensor_Data makeSensorThreeAxisData(
       const chreSensorThreeAxisData *threeAxisDataFromChre, uint8_t sensorType);
 
   /**
-   * @param floatDataFromChre Three axis sensor data from CHRE.
+   * @param floatDataFromChre Float sensor data from CHRE.
    * @param sensorType The sensor type that sent the three axis data.
    *
    * @return The Data proto message that is ready to be sent to host with float
    * data.
    */
-  chre_cross_validation_Data makeSensorFloatData(
+  chre_cross_validation_sensor_Data makeSensorFloatData(
       const chreSensorFloatData *floatDataFromChre, uint8_t sensorType);
+
+  /**
+   * @param proximtyDataFromChre Proximity sensor data from CHRE.
+   * @param sensorType The sensor type that sent the three axis data.
+   *
+   * @return The Data proto message that is ready to be sent to host with float
+   * data.
+   */
+  chre_cross_validation_sensor_Data makeSensorProximityData(
+      const chreSensorByteData *proximityDataFromChre);
 
   /**
    * Handle sensor three axis data from CHRE.
@@ -228,11 +269,18 @@ class Manager {
                              uint8_t sensorType);
 
   /**
+   * Handle proximity sensor data from CHRE.
+   *
+   * @param proximityDataFromChre The data to parse.
+   */
+  void handleProximityData(const chreSensorByteData *proximityDataFromChre);
+
+  /**
    * Encode and send data to be validated to host.
    *
    * @param data The data to encode and send.
    */
-  void encodeAndSendDataToHost(const chre_cross_validation_Data &data);
+  void encodeAndSendDataToHost(const chre_cross_validation_sensor_Data &data);
 
   /**
    * Determine if nanoapp is ready to process new sensor data.
@@ -263,7 +311,7 @@ class Manager {
 // The chre cross validator manager singleton.
 typedef chre::Singleton<Manager> ManagerSingleton;
 
-}  // namespace cross_validator
+}  // namespace cross_validator_sensor
 
 }  // namespace chre
 

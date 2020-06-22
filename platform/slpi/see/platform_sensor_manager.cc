@@ -87,7 +87,8 @@ bool isBigImageSensorType(uint8_t sensorType) {
   return (sensorType == CHRE_SLPI_SENSOR_TYPE_BIG_IMAGE_ACCEL ||
           sensorType == CHRE_SLPI_SENSOR_TYPE_BIG_IMAGE_UNCAL_ACCEL ||
           sensorType == CHRE_SLPI_SENSOR_TYPE_BIG_IMAGE_UNCAL_GYRO ||
-          sensorType == CHRE_SLPI_SENSOR_TYPE_BIG_IMAGE_UNCAL_MAG);
+          sensorType == CHRE_SLPI_SENSOR_TYPE_BIG_IMAGE_UNCAL_MAG ||
+          sensorType == CHRE_SLPI_SENSOR_TYPE_BIG_IMAGE_LIGHT);
 }
 
 /**
@@ -107,6 +108,8 @@ bool getBigImageSensorTypeFromDataType(const char *dataType, bool calibrated,
     *sensorType = CHRE_SLPI_SENSOR_TYPE_BIG_IMAGE_UNCAL_GYRO;
   } else if (strcmp(dataType, "mag") == 0 && !calibrated) {
     *sensorType = CHRE_SLPI_SENSOR_TYPE_BIG_IMAGE_UNCAL_MAG;
+  } else if (strcmp(dataType, "ambient_light") == 0 && calibrated) {
+    *sensorType = CHRE_SLPI_SENSOR_TYPE_BIG_IMAGE_LIGHT;
   } else {
     found = false;
   }
@@ -130,6 +133,8 @@ uint8_t getUimgSensorType(uint8_t sensorType) {
       return CHRE_SENSOR_TYPE_UNCALIBRATED_GYROSCOPE;
     case (CHRE_SENSOR_TYPE_VENDOR_START + 8):
       return CHRE_SENSOR_TYPE_UNCALIBRATED_GEOMAGNETIC_FIELD;
+    case (CHRE_SENSOR_TYPE_VENDOR_START + 9):
+      return CHRE_SENSOR_TYPE_LIGHT;
     default:
       return sensorType;
   }
@@ -524,13 +529,14 @@ void PlatformSensorManagerBase::getBigImageSensors(
     DynamicVector<Sensor> *sensors) {
   CHRE_ASSERT(sensors);
 
-  // Currently, just adding calibrated accel and uncal accel/gyro/mag as they
-  // are the ones we know that big image nanoapps will need at a different
+  // Currently, just adding calibrated accel, uncal accel/gyro/mag and als as
+  // they are the ones we know that big image nanoapps will need at a different
   // batching rate compared to uimg.
   const char *kBigImageDataTypes[] = {
       "accel",
       "gyro",
       "mag",
+      "ambient_light",
   };
 
   DynamicVector<SuidAttr> nullTemperatureSensorList;
@@ -608,19 +614,18 @@ bool PlatformSensorManager::configureSensor(Sensor &sensor,
       .passive = sensorModeIsPassive(request.getMode()),
       .samplingRateHz = static_cast<float>(
           kOneSecondInNanoseconds / request.getInterval().toRawNanoseconds()),
-      // Override batch period to 0 for non-continuous sensors to ensure one
-      // sample per batch.
+      // Override batch period to 0 for micro-image non-continuous sensors to
+      // ensure one sample per batch so that nanoapps do not miss state changes.
       .batchPeriodUs =
-          !sensor.isContinuous()
+#ifdef CHRE_SLPI_UIMG_ENABLED
+          (!sensor.isContinuous() &&
+           !isBigImageSensorType(sensor.getSensorType()))
               ? 0
-              : static_cast<uint32_t>(request.getLatency().toRawNanoseconds() /
-                                      kOneMicrosecondInNanoseconds),
+              :
+#endif
+              static_cast<uint32_t>(request.getLatency().toRawNanoseconds() /
+                                    kOneMicrosecondInNanoseconds),
   };
-
-  if (req.enable && req.passive && !sensor.isPassiveSupported()) {
-    LOGD("Promoting sensor %" PRIu8 " passive request to active",
-         sensor.getSensorType());
-  }
 
   SeeHelper &seeHelper = getSeeHelperForSensorType(sensor.getSensorType());
   bool wasInUImage = slpiInUImage();
@@ -670,17 +675,13 @@ bool PlatformSensorManager::configureSensor(Sensor &sensor,
   }
 
   if (success) {
-    if (request.getMode() == SensorMode::Off) {
-      sensor.setLastEvent(nullptr);
-    }
-
     // TODO: remove setSamplingStatus when .latency is available in status
     // update from SEE.
     struct chreSensorSamplingStatus status;
     if (sensor.getSamplingStatus(&status)) {
       // If passive request is not supported by this SEE sensor, it won't be
       // dynamically enabled/disabled and its status stays the same as set here.
-      if (!sensor.isPassiveSupported()) {
+      if (!sensor.supportsPassiveMode()) {
         status.enabled = req.enable;
       }
       status.latency = req.batchPeriodUs * kOneMicrosecondInNanoseconds;
@@ -720,10 +721,15 @@ bool PlatformSensorManager::getThreeAxisBias(
         PlatformSensorTypeHelpers::toCalibratedSensorType(sensorType);
 #endif
     if (!calHelper->getBias(calSensorType, bias)) {
-      // Set to zero value + unknown accuracy per CHRE API requirements.
+      // Set to zero bias + unknown accuracy per CHRE API requirements.
       memset(bias, 0, sizeof(chreSensorThreeAxisData));
+      bias->header.readingCount = 1;
       bias->header.accuracy = CHRE_SENSOR_ACCURACY_UNKNOWN;
     }
+
+    // Overwrite sensorHandle to match the request type.
+    getSensorRequestManager().getSensorHandle(sensorType,
+                                              &bias->header.sensorHandle);
   }
 
   return success;
@@ -757,30 +763,41 @@ void PlatformSensorManagerBase::onSamplingStatusUpdate(
   // TODO: Once the latency field is actually filled in by SEE, modify this
   // logic to avoid reacting if the latency and interval of the sensor are
   // updated separately, but contain the same info as before.
-  if (sensor != nullptr &&
-      !isSameStatusUpdate(sensor->mLastReceivedSamplingStatus, *status.get())) {
-    sensor->mLastReceivedSamplingStatus = *status.get();
+  if (sensor != nullptr) {
+    // Ignore the enabled flag from status update if this is not a passive mode
+    // supported sensor because this may cause the sampling status in CHRE to
+    // go out of sync with reality
+    if (!sensor->supportsPassiveMode()) {
+      status->status.enabled =
+          sensor->mLastReceivedSamplingStatus.status.enabled;
+      status->enabledValid = sensor->mLastReceivedSamplingStatus.enabledValid;
+    }
+    if (!isSameStatusUpdate(sensor->mLastReceivedSamplingStatus,
+                            *status.get())) {
+      sensor->mLastReceivedSamplingStatus = *status.get();
 
-    auto callback = [](uint16_t /* type */, void *data) {
-      auto cbData = UniquePtr<SeeHelperCallbackInterface::SamplingStatusData>(
-          static_cast<SeeHelperCallbackInterface::SamplingStatusData *>(data));
+      auto callback = [](uint16_t /* type */, void *data) {
+        auto cbData = UniquePtr<SeeHelperCallbackInterface::SamplingStatusData>(
+            static_cast<SeeHelperCallbackInterface::SamplingStatusData *>(
+                data));
 
-      uint32_t sensorHandle;
-      getSensorRequestManager().getSensorHandle(cbData->sensorType,
-                                                &sensorHandle);
+        uint32_t sensorHandle;
+        getSensorRequestManager().getSensorHandle(cbData->sensorType,
+                                                  &sensorHandle);
 
-      // Memory will be freed after core framework performs its updates.
-      struct chreSensorSamplingStatus *status =
-          memoryAlloc<struct chreSensorSamplingStatus>();
-      mergeUpdatedStatus(sensorHandle, *cbData.get(), status);
+        // Memory will be freed after core framework performs its updates.
+        struct chreSensorSamplingStatus *status =
+            memoryAlloc<struct chreSensorSamplingStatus>();
+        mergeUpdatedStatus(sensorHandle, *cbData.get(), status);
 
-      getSensorRequestManager().handleSamplingStatusUpdate(sensorHandle,
-                                                           status);
-    };
-    // Schedule a deferred callback to handle sensor status change in the main
-    // thread.
-    EventLoopManagerSingleton::get()->deferCallback(
-        SystemCallbackType::SensorStatusUpdate, status.release(), callback);
+        getSensorRequestManager().handleSamplingStatusUpdate(sensorHandle,
+                                                             status);
+      };
+      // Schedule a deferred callback to handle sensor status change in the main
+      // thread.
+      EventLoopManagerSingleton::get()->deferCallback(
+          SystemCallbackType::SensorStatusUpdate, status.release(), callback);
+    }
   }
 }
 
