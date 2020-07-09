@@ -45,8 +45,10 @@ void Manager::handleEvent(uint32_t senderInstanceId, uint16_t eventType,
       break;
     case CHRE_EVENT_WIFI_ASYNC_RESULT:
       handleWifiAsyncResult(static_cast<const chreAsyncResult *>(eventData));
+      break;
     case CHRE_EVENT_WIFI_SCAN_RESULT:
       handleWifiScanResult(static_cast<const chreWifiScanEvent *>(eventData));
+      break;
     default:
       LOGE("Unknown message type %" PRIu16 "received when handling event",
            eventType);
@@ -134,20 +136,15 @@ void Manager::handleDataMessage(const chreMessageFromHostData *hostData) {
 }
 
 void Manager::handleWifiScanResult(const chreWifiScanEvent *event) {
-  if (event->resultTotal == 0) {
-    // TODO: Find out why this happens and how to deal with it.
-    LOGD("event->resultTotal was 0. Ignoring this event.");
-  } else {
-    for (uint8_t i = 0; i < event->resultCount; i++) {
-      mChreScanResults[mChreScanResultsI++] = WifiScanResult(event->results[i]);
-    }
-    mNumResultsProcessed += event->resultCount;
-    if (mNumResultsProcessed >= event->resultTotal) {
-      mChreScanResultsSize = mChreScanResultsI;
-      mChreDataCollectionDone = true;
-      if (mApDataCollectionDone) {
-        compareAndSendResultToHost();
-      }
+  for (uint8_t i = 0; i < event->resultCount; i++) {
+    mChreScanResults[mChreScanResultsI++] = WifiScanResult(event->results[i]);
+  }
+  mNumResultsProcessed += event->resultCount;
+  if (mNumResultsProcessed >= event->resultTotal) {
+    mChreScanResultsSize = mChreScanResultsI;
+    mChreDataCollectionDone = true;
+    if (mApDataCollectionDone) {
+      compareAndSendResultToHost();
     }
   }
 }
@@ -155,11 +152,11 @@ void Manager::handleWifiScanResult(const chreWifiScanEvent *event) {
 void Manager::compareAndSendResultToHost() {
   constexpr uint16_t kMaxSizeErrMsg = 1000;
   char *errMsg = static_cast<char *>(chreHeapAlloc(kMaxSizeErrMsg));
-  memset(errMsg, 0, kMaxSizeErrMsg);
   chre_test_common_TestResult testResult;
   if (errMsg == nullptr) {
     LOG_OOM();
   } else {
+    memset(errMsg, 0, kMaxSizeErrMsg);
     // Logging all info about the scan results for debug purposes
     if (mApScanResultsSize != mChreScanResultsSize) {
       testResult = makeTestResultProtoMessage(

@@ -28,7 +28,7 @@ import android.hardware.location.NanoAppMessage;
 
 import androidx.test.InstrumentationRegistry;
 
-import com.google.android.chre.nanoapp.proto.ChreCrossValidation;
+import com.google.android.chre.nanoapp.proto.ChreCrossValidationSensor;
 import com.google.android.utils.chre.ChreTestUtil;
 import com.google.common.collect.BiMap;
 import com.google.common.collect.HashBiMap;
@@ -141,17 +141,17 @@ public class ChreCrossValidatorSensor
     * @return The nanoapp message used to start the data collection in chre
     */
     private NanoAppMessage makeStartNanoAppMessage() {
-        int messageType = ChreCrossValidation.MessageType.CHRE_CROSS_VALIDATION_START_VALUE;
-        ChreCrossValidation.StartSensorCommand startSensor =
-                ChreCrossValidation.StartSensorCommand.newBuilder()
+        int messageType = ChreCrossValidationSensor.MessageType.CHRE_CROSS_VALIDATION_START_VALUE;
+        ChreCrossValidationSensor.StartSensorCommand startSensor =
+                ChreCrossValidationSensor.StartSensorCommand.newBuilder()
                 .setChreSensorType(getChreSensorType())
                 .setIntervalInMs(mSamplingIntervalInMs)
                 .setLatencyInMs(SAMPLING_LATENCY_IN_MS)
                 .setIsContinuous(sensorIsContinuous())
                 .build();
-        ChreCrossValidation.StartCommand startCommand =
-                ChreCrossValidation.StartCommand.newBuilder().setStartSensorCommand(startSensor)
-                .build();
+        ChreCrossValidationSensor.StartCommand startCommand =
+                ChreCrossValidationSensor.StartCommand.newBuilder()
+                .setStartSensorCommand(startSensor).build();
         return NanoAppMessage.createMessageToNanoApp(
                 mNappBinary.getNanoAppId(), messageType, startCommand.toByteArray());
     }
@@ -159,9 +159,9 @@ public class ChreCrossValidatorSensor
     @Override
     protected void parseDataFromNanoAppMessage(NanoAppMessage message) {
         final String kParseDataErrorPrefix = "While parsing data from nanoapp: ";
-        ChreCrossValidation.Data dataProto;
+        ChreCrossValidationSensor.Data dataProto;
         try {
-            dataProto = ChreCrossValidation.Data.parseFrom(message.getMessageBody());
+            dataProto = ChreCrossValidationSensor.Data.parseFrom(message.getMessageBody());
         } catch (InvalidProtocolBufferException e) {
             setErrorStr("Error parsing protobuff: " + e);
             return;
@@ -169,7 +169,7 @@ public class ChreCrossValidatorSensor
         if (!dataProto.hasSensorData()) {
             setErrorStr(kParseDataErrorPrefix + "found non sensor type data");
         } else {
-            ChreCrossValidation.SensorData sensorData = dataProto.getSensorData();
+            ChreCrossValidationSensor.SensorData sensorData = dataProto.getSensorData();
             int sensorType = chreToApSensorType(sensorData.getChreSensorType());
             if (!isSensorTypeCurrent(sensorType)) {
                 setErrorStr(
@@ -177,7 +177,7 @@ public class ChreCrossValidatorSensor
                         + "incorrect sensor type %d when expecting %d",
                         sensorType, mSensor.getType()));
             } else {
-                for (ChreCrossValidation.SensorDatapoint datapoint :
+                for (ChreCrossValidationSensor.SensorDatapoint datapoint :
                         sensorData.getDatapointsList()) {
                     int valuesLength = datapoint.getValuesList().size();
                     if (valuesLength != mSensorConfig.expectedValuesLength) {
@@ -276,7 +276,7 @@ public class ChreCrossValidatorSensor
         map.put(Sensor.TYPE_GYROSCOPE, new CrossValidatorSensorConfig(3, 0.01f));
         map.put(Sensor.TYPE_MAGNETIC_FIELD, new CrossValidatorSensorConfig(3, 0.05f));
         map.put(Sensor.TYPE_PRESSURE, new CrossValidatorSensorConfig(1, 0.01f));
-        map.put(Sensor.TYPE_LIGHT, new CrossValidatorSensorConfig(1, 0.01f));
+        map.put(Sensor.TYPE_LIGHT, new CrossValidatorSensorConfig(1, 0.07f));
         map.put(Sensor.TYPE_PROXIMITY, new CrossValidatorSensorConfig(1, 0.01f));
         return map;
     }
@@ -352,11 +352,11 @@ public class ChreCrossValidatorSensor
         if (mApDatapointsArray[0].timestamp < mChreDatapointsArray[0].timestamp) {
             matchChre = 0;
             matchAp = indexOfFirstClosestDatapoint((SensorDatapoint[]) mApDatapointsArray,
-                                                   shorterDpLength, mChreDatapointsArray[0]);
+                                                   mChreDatapointsArray[0]);
         } else {
             matchAp = 0;
             matchChre = indexOfFirstClosestDatapoint((SensorDatapoint[]) mChreDatapointsArray,
-                                                     shorterDpLength, mApDatapointsArray[0]);
+                                                     mApDatapointsArray[0]);
         }
         Assert.assertTrue("Did not find matching timestamps to align AP and CHRE datapoints.",
                           (matchAp != -1 && matchChre != -1));
@@ -365,8 +365,9 @@ public class ChreCrossValidatorSensor
         int chreStartI = matchChre;
         int newApLength = mApDatapointsArray.length - apStartI;
         int newChreLength = mChreDatapointsArray.length - chreStartI;
-        int chreEndI = chreStartI + Math.min(newApLength, newChreLength);
-        int apEndI = apStartI + Math.min(newApLength, newChreLength);
+        int minLength = Math.min(newApLength, newChreLength);
+        int chreEndI = chreStartI + minLength;
+        int apEndI = apStartI + minLength;
         mApDatapointsArray = Arrays.copyOfRange(mApDatapointsArray, apStartI, apEndI);
         mChreDatapointsArray = Arrays.copyOfRange(mChreDatapointsArray, chreStartI, chreEndI);
     }
@@ -418,13 +419,12 @@ public class ChreCrossValidatorSensor
 
     /**
      * @param datapoints Array of dataoints to compare timestamps to laterDp
-     * @param shorterLength Length of shorter datapoints array
      * @param laterDp SensorDatapoint whose timestamp will be compared to the datapoints in array
      *    to find the first pair that match.
      */
-    private int indexOfFirstClosestDatapoint(SensorDatapoint[] sensorDatapoints, int shorterLength,
+    private int indexOfFirstClosestDatapoint(SensorDatapoint[] sensorDatapoints,
                                              SensorDatapoint laterDp) {
-        for (int i = 0; i < shorterLength; i++) {
+        for (int i = 0; i < sensorDatapoints.length; i++) {
             if (datapointTimestampsAreSimilar(sensorDatapoints[i], laterDp)) {
                 return i;
             }
