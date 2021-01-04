@@ -22,7 +22,6 @@ import android.hardware.location.ContextHubManager;
 import android.hardware.location.ContextHubTransaction;
 import android.hardware.location.NanoAppBinary;
 import android.hardware.location.NanoAppMessage;
-import android.hardware.location.NanoAppState;
 import android.util.Log;
 
 import com.google.android.utils.chre.ChreTestUtil;
@@ -87,11 +86,17 @@ public abstract class ContextHubGeneralTestExecutor extends ContextHubClientCall
         // needs to be included in this test executor (e.g. deliver messages from it).
         private final boolean mLoadAtInit;
 
+        // Set to false if the nanoapp should not send a start message at init. An example of where
+        // this is not needed is for test nanoapps that use the general_test protocol, but do not
+        // require a start message (e.g. starts on load like the busy_startup nanoapp).
+        private final boolean mSendStartMessage;
+
         public GeneralTestNanoApp(NanoAppBinary nanoAppBinary,
                 ContextHubTestConstants.TestNames testName) {
             mTestName = testName;
             mNanoAppBinary = nanoAppBinary;
             mLoadAtInit = true;
+            mSendStartMessage = true;
         }
 
         public GeneralTestNanoApp(NanoAppBinary nanoAppBinary,
@@ -99,6 +104,16 @@ public abstract class ContextHubGeneralTestExecutor extends ContextHubClientCall
             mTestName = testName;
             mNanoAppBinary = nanoAppBinary;
             mLoadAtInit = loadAtInit;
+            mSendStartMessage = true;
+        }
+
+        public GeneralTestNanoApp(NanoAppBinary nanoAppBinary,
+                ContextHubTestConstants.TestNames testName,
+                boolean loadAtInit, boolean sendStartMessage) {
+            mTestName = testName;
+            mNanoAppBinary = nanoAppBinary;
+            mLoadAtInit = loadAtInit;
+            mSendStartMessage = sendStartMessage;
         }
 
         public NanoAppBinary getNanoAppBinary() {
@@ -111,6 +126,10 @@ public abstract class ContextHubGeneralTestExecutor extends ContextHubClientCall
 
         public boolean loadAtInit() {
             return mLoadAtInit;
+        }
+
+        public boolean sendStartMessage() {
+            return mSendStartMessage;
         }
     }
 
@@ -173,10 +192,11 @@ public abstract class ContextHubGeneralTestExecutor extends ContextHubClientCall
     public void init() {
         Assert.assertFalse("init() must not be invoked when already initialized", mInitialized);
 
+        // Initialize the CountDownLatch before run() since some nanoapps will start on load.
+        mCountDownLatch = new CountDownLatch(1);
+
         mContextHubClient = mContextHubManager.createClient(mContextHubInfo, this);
         Assert.assertTrue(mContextHubClient != null);
-
-        unloadAllNanoApps();
 
         for (GeneralTestNanoApp test : mGeneralTestNanoAppList) {
             if (test.loadAtInit()) {
@@ -195,10 +215,9 @@ public abstract class ContextHubGeneralTestExecutor extends ContextHubClientCall
      */
     public void run(long timeoutSeconds) {
         mThreadId = Thread.currentThread().getId();
-        mCountDownLatch = new CountDownLatch(1);
 
         for (GeneralTestNanoApp test : mGeneralTestNanoAppList) {
-            if (test.loadAtInit()) {
+            if (test.loadAtInit() && test.sendStartMessage()) {
                 sendMessageToNanoAppOrFail(test.getNanoAppBinary().getNanoAppId(),
                         test.getTestName().asInt(), new byte[0] /* data */);
             }
@@ -317,15 +336,6 @@ public abstract class ContextHubGeneralTestExecutor extends ContextHubClientCall
      */
     protected abstract void handleMessageFromNanoApp(
             long nanoAppId, ContextHubTestConstants.MessageType type, byte[] data);
-
-    private void unloadAllNanoApps() {
-        List<NanoAppState> stateList =
-                ChreTestUtil.queryNanoAppsAssertSuccess(mContextHubManager, mContextHubInfo);
-        for (NanoAppState state : stateList) {
-            ChreTestUtil.unloadNanoAppAssertSuccess(
-                    mContextHubManager, mContextHubInfo, state.getNanoAppId());
-        }
-    }
 
     // TODO: Remove this hack
     protected NanoAppMessage hackMessageToNanoApp(NanoAppMessage message) {

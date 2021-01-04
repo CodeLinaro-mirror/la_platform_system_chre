@@ -18,8 +18,11 @@
 #define CHPP_MACROS_H_
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stddef.h>
 #include <stdlib.h>
+
+#include "chpp/memory.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -52,6 +55,11 @@ extern "C" {
 #define CHPP_DEBUG_ASSERT(var) CHPP_ASSERT(var)
 #endif
 
+#ifndef PRIu64  // Pre-C99 lacks PRIu64 support. Note that the correct
+                // definition on pre-C99 systems would be compiler-dependent.
+#define PRIu64 "llu"
+#endif
+
 #if defined(__GNUC__) && (__STDC_VERSION__ >= 201112L)
 #define CHPP_C11_OR_NEWER
 #endif
@@ -66,11 +74,17 @@ extern "C" {
 #define CHPP_STATIC_ASSERT2(cond, line) CHPP_STATIC_ASSERT3(cond, line)
 #define CHPP_STATIC_ASSERT(cond, msg) CHPP_STATIC_ASSERT2(cond, __LINE__)
 
-#endif
+#endif  // CHPP_C11_OR_NEWER
 
-// TODO: Need platform-based time functionality
-#define chppGetCurrentTime() 1
+// Time-related macros
 #define CHPP_TIME_NONE 0
+#define CHPP_MSEC_PER_SEC UINT64_C(1000)
+#define CHPP_USEC_PER_MSEC UINT64_C(1000)
+#define CHPP_NSEC_PER_USEC UINT64_C(1000)
+#define CHPP_USEC_PER_SEC (CHPP_USEC_PER_MSEC * CHPP_MSEC_PER_SEC)
+#define CHPP_NSEC_PER_MSEC (CHPP_NSEC_PER_USEC * CHPP_USEC_PER_MSEC)
+#define CHPP_NSEC_PER_SEC \
+  (CHPP_NSEC_PER_USEC * CHPP_USEC_PER_MSEC * CHPP_MSEC_PER_SEC)
 
 #if defined(__GNUC__) || defined(__clang__)
 #define check_types_match(t1, t2) ((__typeof__(t1) *)0 != (__typeof__(t2) *)0)
@@ -92,11 +106,19 @@ extern "C" {
 #define CHPP_PACKED_START
 #define CHPP_PACKED_END
 #define CHPP_PACKED_ATTR __attribute__((packed))
+
 #elif defined(__ICCARM__) || defined(__CC_ARM)
 // For IAR ARM and Keil MDK-ARM compilers
 #define CHPP_PACKED_START _Pragma("pack(push, 1)")
 #define CHPP_PACKED_END _Pragma("pack(pop)")
 #define CHPP_PACKED_ATTR
+
+#elif defined(_MSC_VER)
+// For Microsoft Visual Studio
+#define CHPP_PACKED_START __pragma(pack(push, 1))
+#define CHPP_PACKED_END __pragma(pack(pop))
+#define CHPP_PACKED_ATTR
+
 #else
 // Unknown compiler
 #error Unrecognized compiler
@@ -107,6 +129,10 @@ extern "C" {
     chppFree(p);                 \
     (p) = NULL;                  \
   } while (0)
+
+//! Cast a const pointer to a non-const. This is necessary for removing const
+//! with the -Wcast-qual compiler flag.
+#define CHPP_CONST_CAST_POINTER(p) (void *)(intptr_t)(p)
 
 #ifdef __cplusplus
 }

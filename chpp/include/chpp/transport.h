@@ -21,10 +21,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "chpp/condition_variable.h"
 #include "chpp/link.h"
 #include "chpp/macros.h"
 #include "chpp/mutex.h"
 #include "chpp/notifier.h"
+#include "chpp/transport_signals.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -79,23 +81,26 @@ extern "C" {
  * To be safe, this should be less than half of the maximum uint8_t value.
  * Otherwise, ChppTxDatagramQueue should be updated accordingly.
  */
-#define CHPP_TX_DATAGRAM_QUEUE_LEN 16
+#define CHPP_TX_DATAGRAM_QUEUE_LEN ((uint8_t)16)
 
 /**
  * Maximum payload of packets at the link layer.
- * TODO: Negotiate or advertise MTU
+ * TODO: Negotiate or advertise MTU. In the mean time, set default as to achieve
+ * transport TX MTU of 1024.
  */
 #define CHPP_LINK_TX_MTU_BYTES                                               \
-  MAX(CHPP_PLATFORM_LINK_TX_MTU_BYTES,                                       \
+  ((uint16_t)MIN(                                                            \
+      CHPP_PLATFORM_LINK_TX_MTU_BYTES,                                       \
       (1024 + CHPP_PREAMBLE_LEN_BYTES + sizeof(struct ChppTransportHeader) + \
-       sizeof(struct ChppTransportFooter)))
+       sizeof(struct ChppTransportFooter))))
 
 /**
  * Maximum payload of packets at the transport layer.
  */
-#define CHPP_TRANSPORT_TX_MTU_BYTES                   \
-  (CHPP_LINK_TX_MTU_BYTES - CHPP_PREAMBLE_LEN_BYTES - \
-   sizeof(struct ChppTransportHeader) - sizeof(struct ChppTransportFooter))
+#define CHPP_TRANSPORT_TX_MTU_BYTES                              \
+  ((uint16_t)(CHPP_LINK_TX_MTU_BYTES - CHPP_PREAMBLE_LEN_BYTES - \
+              sizeof(struct ChppTransportHeader) -               \
+              sizeof(struct ChppTransportFooter)))
 
 /************************************************
  *  Status variables to store context in lieu of global variables (this)
@@ -105,6 +110,11 @@ extern "C" {
  * Error codes optionally reported in ChppTransportHeader (Least significant
  * nibble of int8_t packetCode).
  */
+#define CHPP_TRANSPORT_ERROR_MASK LEAST_SIGNIFICANT_NIBBLE
+#define CHPP_TRANSPORT_GET_ERROR(value) \
+  ((enum ChppTransportErrorCode)(       \
+      (value)&CHPP_TRANSPORT_ERROR_MASK))  // TODO: Consider checking if this
+                                           // maps into a valid enum
 enum ChppTransportErrorCode {
   //! No error reported (either ACK or implicit NACK)
   CHPP_TRANSPORT_ERROR_NONE = 0,
@@ -125,11 +135,17 @@ enum ChppTransportErrorCode {
 };
 
 /**
- * Packet attributes in ChppTransportHeader (Most significant nibble of int8_t
- * packetCode).
+ * Packet attributes in ChppTransportHeader (Most significant nibble (MSN) of
+ * int8_t packetCode).
  */
 #define CHPP_TRANSPORT_ATTR_VALUE(value) (((value)&0x0f) << 4)
 #define CHPP_TRANSPORT_ATTR_MASK MOST_SIGNIFICANT_NIBBLE
+#define CHPP_TRANSPORT_GET_ATTR(value)   \
+  ((enum ChppTransportPacketAttributes)( \
+      (value)&CHPP_TRANSPORT_ATTR_MASK))  // TODO: Consider checking if this
+                                          // maps into a valid enum
+#define CHPP_TRANSPORT_SET_ATTR(code, value) \
+  code = ((code & CHPP_TRANSPORT_ERROR_MASK) | value)
 enum ChppTransportPacketAttributes {
   //! None
   CHPP_TRANSPORT_ATTR_NONE = CHPP_TRANSPORT_ATTR_VALUE(0),
@@ -137,7 +153,14 @@ enum ChppTransportPacketAttributes {
   CHPP_TRANSPORT_ATTR_RESET = CHPP_TRANSPORT_ATTR_VALUE(1),
   //! Reset Ack
   CHPP_TRANSPORT_ATTR_RESET_ACK = CHPP_TRANSPORT_ATTR_VALUE(2),
+  //! Transport-Layer Loopback Request
+  CHPP_TRANSPORT_ATTR_LOOPBACK_REQUEST = CHPP_TRANSPORT_ATTR_VALUE(3),
+  //! Transport-Layer Loopback Response
+  CHPP_TRANSPORT_ATTR_LOOPBACK_RESPONSE = CHPP_TRANSPORT_ATTR_VALUE(4),
 };
+
+#define CHPP_ATTR_AND_ERROR_TO_PACKET_CODE(attr, error) \
+  ((uint8_t)(attr) | (uint8_t)(error))
 
 /**
  * CHPP Transport Layer header (not including the preamble)
@@ -170,8 +193,7 @@ CHPP_PACKED_END
  */
 CHPP_PACKED_START
 struct ChppTransportFooter {
-  // Checksum algo TBD. Maybe IEEE CRC-32?
-  uint32_t checksum;
+  uint32_t checksum;  // IEEE CRC-32 initialized to 0xFFFFFFFF
 } CHPP_PACKED_ATTR;
 CHPP_PACKED_END
 
@@ -329,14 +351,21 @@ struct ChppTransportState {
   struct ChppTransportHeader rxHeader;  // Rx packet header
   struct ChppTransportFooter rxFooter;  // Rx packet footer (checksum)
   struct ChppDatagram rxDatagram;       // Rx datagram
+  uint8_t loopbackResult;  // Last transport-layer loopback test result as an
+                           // enum ChppAppErrorCode
 
   struct ChppTxStatus txStatus;                // Tx state
   struct ChppTxDatagramQueue txDatagramQueue;  // Queue of datagrams to be Tx
   struct PendingTxPacket pendingTxPacket;      // Outgoing packet to Link Layer
+  struct ChppDatagram transportLoopbackData;   // Transport-layer loopback
+                                               // request data, if any
 
   struct ChppMutex mutex;          // Lock for transport state (i.e. context)
   struct ChppNotifier notifier;    // Notifier for main thread
   enum ChppResetState resetState;  // Maintains state of a reset
+
+  struct ChppConditionVariable
+      resetCondVar;  // Condvar specifically to wait for resetState
 
   //! This MUST be the last field in the ChppTransportState structure, otherwise
   //! chppResetTransportContext() will not work properly.
@@ -379,6 +408,18 @@ void chppTransportInit(struct ChppTransportState *transportContext,
 void chppTransportDeinit(struct ChppTransportState *transportContext);
 
 /**
+ * Blocking call until CHPP has finished resetting.
+ *
+ * @param transportContext, A non-null pointer to ChppTransportState
+ * initialized previously in chppTransportDeinit().
+ * @param timeoutMs The timeout in milliseconds.
+ *
+ * @return False if timed out.
+ */
+bool chppTransportWaitForResetComplete(
+    struct ChppTransportState *transportContext, uint64_t timeoutMs);
+
+/**
  * Processes all incoming data on the serial port based on the Rx state.
  * stream. Checks checksum, triggering the correct response (ACK / NACK).
  * Moves the state to CHPP_STATE_PREAMBLE afterwards.
@@ -414,7 +455,7 @@ void chppTxTimeoutTimerCb(struct ChppTransportState *context);
 void chppRxTimeoutTimerCb(struct ChppTransportState *context);
 
 /**
- * Enqueues an outgoing datagram of a specified length and ffrees the payload
+ * Enqueues an outgoing datagram of a specified length and frees the payload
  * asynchronously after it is sent. The payload must have been allocated by the
  * caller using chppMalloc.
  *
@@ -436,10 +477,10 @@ bool chppEnqueueTxDatagramOrFail(struct ChppTransportState *context, void *buf,
  * an OOM situation over the wire.
  *
  * @param context Maintains status for each transport layer instance.
- * @param packetCode Error code and packet attributes to be sent.
+ * @param errorCode Error code to be sent.
  */
 void chppEnqueueTxErrorDatagram(struct ChppTransportState *context,
-                                uint8_t packetCode);
+                                enum ChppTransportErrorCode errorCode);
 
 /**
  * Starts the main thread for CHPP's Transport Layer. This thread needs to be
@@ -455,15 +496,47 @@ void chppEnqueueTxErrorDatagram(struct ChppTransportState *context,
 void chppWorkThreadStart(struct ChppTransportState *context);
 
 /**
+ * Handles signals set for the CHPP transport instance. This method should be
+ * invoked externally if chppWorkThreadStart() cannot be directly used, for
+ * example if the system does not support thread signaling and needs explicit
+ * control of the CHPP work thread from an outer control loop. By "outer control
+ * loop," we mean the code path triggering work on the CHPP transport layer.
+ *
+ * Note that if a platform uses this method, the outer control loop MUST
+ * replicate the behavior in the chppWorkThreadStart() method exactly. All
+ * pending signals MUST be handled prior to the suspension of the outer control
+ * loop, and any initialization sequence MUST be replicated.
+ *
+ * @param context Maintains status for each transport layer instance.
+ * @params signals The signals to process. Should be obtained via
+ * chppNotifierWait() for the given transport context's notifier.
+ *
+ * @return true if the CHPP work thread should exit.
+ */
+bool chppWorkThreadHandleSignal(struct ChppTransportState *context,
+                                uint32_t signals);
+
+/**
  * Signals the main thread for CHPP's Transport Layer to perform some work. This
  * method should only be called from the link layer.
+ *
+ * Note that this method must be safe to call from an interrupt context, as the
+ * platform link layer implementation may send a signal from one (e.g. handling
+ * an interrupt from the physical layer or inputs from the remote endpoint).
  *
  * @param params Platform-specific struct with link details / parameters.
  * @param signal The signal that describes the work to be performed. Only bits
  * specified by CHPP_TRANSPORT_SIGNAL_PLATFORM_MASK can be set.
  */
-void chppWorkThreadSignalFromLink(struct ChppPlatformLinkParameters *params,
-                                  uint32_t signal);
+static inline void chppWorkThreadSignalFromLink(
+    struct ChppPlatformLinkParameters *params, uint32_t signal) {
+  struct ChppTransportState *context =
+      container_of(params, struct ChppTransportState, linkParams);
+
+  CHPP_ASSERT((signal & ~(CHPP_TRANSPORT_SIGNAL_PLATFORM_MASK)) == 0);
+  chppNotifierSignal(&context->notifier,
+                     signal & CHPP_TRANSPORT_SIGNAL_PLATFORM_MASK);
+}
 
 /**
  * Stops the main thread for CHPP's Transport Layer that has been started by
@@ -474,7 +547,7 @@ void chppWorkThreadSignalFromLink(struct ChppPlatformLinkParameters *params,
  */
 void chppWorkThreadStop(struct ChppTransportState *context);
 
-/*
+/**
  * Notifies the transport layer that the link layer is done sending the previous
  * payload (as provided to platformLinkSend() through buf and len) and can
  * accept more data.
@@ -490,7 +563,7 @@ void chppWorkThreadStop(struct ChppTransportState *context);
 void chppLinkSendDoneCb(struct ChppPlatformLinkParameters *params,
                         enum ChppLinkErrorCode error);
 
-/*
+/**
  * Notifies the transport layer that the app layer is done with the previous
  * payload (as provided to chppProcessRxDatagram() through buf and len), so it
  * is freed appropriately etc.
@@ -504,13 +577,31 @@ void chppLinkSendDoneCb(struct ChppPlatformLinkParameters *params,
 void chppAppProcessDoneCb(struct ChppTransportState *context, uint8_t *buf);
 
 /**
+ * Sends out transport-layer loopback data. Note that in most situations, an
+ * application-layer loopback test is pprefrable as it is more thorough and
+ * provides statistics regarding the correctness of the loopbacked data.
+ *
+ * The result will be available later, asynchronously, as a ChppAppErrorCode
+ * enum in context->loopbackResult.
+ *
+ * @param context Maintains status for each transport layer instance.
+ * @param buf Pointer to the loopback data to be sent. Cannot be null.
+ * @param len Length of the loopback data.
+ *
+ * @return A ChppLinkErrorCode enum indicating if the transport-layer-loopback
+ * request was accepted. Note that the actual test result will be available
+ * later, asynchronously, in context->loopbackResult.
+ */
+uint8_t chppRunTransportLoopback(struct ChppTransportState *context,
+                                 uint8_t *buf, size_t len);
+/**
  * Sends a reset or reset-ack packet over the link in order to reset the remote
  * side or inform the counterpart of a reset, respectively. The transport
  * layer's configuration is sent as the payload of the reset packet.
  *
- * This function should only be used immediately after initialization, for
- * example upon boot (to send a reset), or when a reset packet is received and
- * acted upon (to send a reset-ack).
+ * This function is used immediately after initialization, for example upon boot
+ * (to send a reset), or when a reset packet is received and acted upon (to send
+ * a reset-ack).
  *
  * @param transportContext Maintains status for each transport layer instance.
  * @param resetType Distinguishes a reset from a reset-ack, as defined in the

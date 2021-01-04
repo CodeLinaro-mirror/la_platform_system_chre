@@ -56,7 +56,7 @@ bool isSensorRequestValid(const Sensor &sensor,
 void updateLastEvent(void *eventData) {
   CHRE_ASSERT(eventData);
 
-  auto callback = [](uint16_t /* type */, void *data) {
+  auto callback = [](uint16_t /*type*/, void *data, void * /*extraData*/) {
     auto *sensorData = static_cast<ChreSensorData *>(data);
     Sensor *sensor =
         EventLoopManagerSingleton::get()->getSensorRequestManager().getSensor(
@@ -177,6 +177,11 @@ bool SensorRequestManager::setSensorRequest(
     if (isSensorRequestValid(sensor, sensorRequest)) {
       // Copy the request so it can be modified below.
       SensorRequest request = sensorRequest;
+      if (sensor.isOneShot()) {
+        // Always use a latency value of ASAP for one-shot sensors since
+        // one-shot data is always expected to be delivered immediately.
+        request.setLatency(Nanoseconds(CHRE_SENSOR_LATENCY_ASAP));
+      }
 
       size_t requestIndex;
       uint8_t sensorType = sensor.getSensorType();
@@ -437,30 +442,18 @@ void SensorRequestManager::handleFlushCompleteEvent(uint32_t sensorHandle,
     // has been received.
     mSensors[sensorHandle].cancelPendingFlushRequestTimer();
 
-    struct CallbackState {
-      uint8_t errorCode;
-      uint32_t sensorHandle;
+    auto callback = [](uint16_t /*type*/, void *data, void *extraData) {
+      uint8_t cbErrorCode = NestedDataPtr<uint8_t>(data);
+      uint32_t cbSensorHandle = NestedDataPtr<uint32_t>(extraData);
+      EventLoopManagerSingleton::get()
+          ->getSensorRequestManager()
+          .handleFlushCompleteEventSync(cbErrorCode, cbSensorHandle);
     };
 
-    auto *cbState = memoryAlloc<CallbackState>();
-    if (cbState == nullptr) {
-      LOG_OOM();
-    } else {
-      cbState->errorCode = errorCode;
-      cbState->sensorHandle = sensorHandle;
-
-      auto callback = [](uint16_t /* eventType */, void *eventData) {
-        auto *cbState = static_cast<CallbackState *>(eventData);
-        EventLoopManagerSingleton::get()
-            ->getSensorRequestManager()
-            .handleFlushCompleteEventSync(cbState->errorCode,
-                                          cbState->sensorHandle);
-        memoryFree(cbState);
-      };
-
-      EventLoopManagerSingleton::get()->deferCallback(
-          SystemCallbackType::SensorFlushComplete, cbState, callback);
-    }
+    EventLoopManagerSingleton::get()->deferCallback(
+        SystemCallbackType::SensorFlushComplete,
+        NestedDataPtr<uint8_t>(errorCode), callback,
+        NestedDataPtr<uint32_t>(sensorHandle));
   }
 }
 
@@ -492,31 +485,20 @@ void SensorRequestManager::handleSensorDataEvent(uint32_t sensorHandle,
 
 void SensorRequestManager::handleSamplingStatusUpdate(
     uint32_t sensorHandle, struct chreSensorSamplingStatus *status) {
-  struct StatusUpdate {
-    uint32_t sensorHandle;
-    struct chreSensorSamplingStatus *status;
+  auto callback = [](uint16_t /*type*/, void *data, void *extraData) {
+    uint32_t cbSensorHandle = NestedDataPtr<uint32_t>(data);
+    auto *cbStatus = static_cast<struct chreSensorSamplingStatus *>(extraData);
+    updateSamplingStatus(cbSensorHandle, *cbStatus);
+    EventLoopManagerSingleton::get()
+        ->getSensorRequestManager()
+        .releaseSamplingStatusUpdate(cbStatus);
   };
-  auto *cbData = memoryAlloc<struct StatusUpdate>();
-  if (cbData == nullptr) {
-    LOG_OOM();
-  } else {
-    cbData->sensorHandle = sensorHandle;
-    cbData->status = status;
 
-    auto callback = [](uint16_t /* type */, void *data) {
-      auto cbData = static_cast<struct StatusUpdate *>(data);
-      updateSamplingStatus(cbData->sensorHandle, *cbData->status);
-      EventLoopManagerSingleton::get()
-          ->getSensorRequestManager()
-          .releaseSamplingStatusUpdate(cbData->status);
-      memoryFree(cbData);
-    };
-
-    // Schedule a deferred callback to handle sensor status change in the main
-    // thread.
-    EventLoopManagerSingleton::get()->deferCallback(
-        SystemCallbackType::SensorStatusUpdate, cbData, callback);
-  }
+  // Schedule a deferred callback to handle sensor status change in the main
+  // thread.
+  EventLoopManagerSingleton::get()->deferCallback(
+      SystemCallbackType::SensorStatusUpdate,
+      NestedDataPtr<uint32_t>(sensorHandle), callback, status);
 }
 
 void SensorRequestManager::handleBiasEvent(uint32_t sensorHandle,
@@ -554,7 +536,7 @@ void SensorRequestManager::logStateToBuffer(DebugDumpWrapper &debugDump) const {
       // below
       debugDump.print(
           " %s: mode=%d int=%" PRIu64 " lat=%" PRIu64 " nappId=%" PRIu32 "\n",
-          mSensors[i].getSensorTypeName(), request.getMode(),
+          mSensors[i].getSensorTypeName(), static_cast<int>(request.getMode()),
           request.getInterval().toRawNanoseconds(),
           request.getLatency().toRawNanoseconds(), request.getInstanceId());
     }
@@ -799,15 +781,12 @@ uint8_t SensorRequestManager::makeFlushRequest(FlushRequest &request) {
       Nanoseconds delay = deadline - now;
       request.isActive = true;
 
-      NestedDataPtr<uint32_t> index(request.sensorHandle);
-
-      auto callback = [](uint16_t /* eventType */, void *eventData) {
-        LOGE("Flush request timed out.");
-        NestedDataPtr<uint32_t> nestedIndex;
-        nestedIndex.dataPtr = eventData;
+      auto callback = [](uint16_t /*type*/, void *data, void * /*extraData*/) {
+        LOGE("Flush request timed out");
+        NestedDataPtr<uint32_t> sensorHandle(data);
         EventLoopManagerSingleton::get()
             ->getSensorRequestManager()
-            .onFlushTimeout(nestedIndex.data);
+            .onFlushTimeout(sensorHandle);
 
         // Send a complete event, thus closing out this flush request. If the
         // request that has just timed out receives a response later, this may
@@ -817,13 +796,13 @@ uint8_t SensorRequestManager::makeFlushRequest(FlushRequest &request) {
         // responses can be properly dropped.
         EventLoopManagerSingleton::get()
             ->getSensorRequestManager()
-            .handleFlushCompleteEventSync(CHRE_ERROR_TIMEOUT, nestedIndex.data);
+            .handleFlushCompleteEventSync(CHRE_ERROR_TIMEOUT, sensorHandle);
       };
 
       sensor.setFlushRequestTimerHandle(
           EventLoopManagerSingleton::get()->setDelayedCallback(
-              SystemCallbackType::SensorFlushTimeout, index.dataPtr, callback,
-              delay));
+              SystemCallbackType::SensorFlushTimeout,
+              NestedDataPtr<uint32_t>(request.sensorHandle), callback, delay));
     }
   } else {
     // Flush request will be made once the pending request is completed.
