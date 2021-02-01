@@ -432,8 +432,9 @@ static enum ChppAppErrorCode chppWifiServiceRequestRangingAsync(
   if (len < sizeof(struct chreWifiRangingParams)) {
     error = CHPP_APP_ERROR_INVALID_ARG;
   } else {
-    struct chreWifiRangingParams *params = (struct chreWifiRangingParams *)buf;
-    if (!wifiServiceContext->api->requestRanging(params)) {
+    struct chreWifiRangingParams params;
+    memcpy(&params, buf, sizeof(struct chreWifiRangingParams));
+    if (!wifiServiceContext->api->requestRanging(&params)) {
       error = CHPP_APP_ERROR_UNSPECIFIED;
 
     } else {
@@ -514,8 +515,8 @@ static void chppWifiServiceScanResponseCallback(bool pending,
     CHPP_ASSERT(false);
 
   } else {
-    response->pending = pending;
-    response->errorCode = errorCode;
+    response->params.pending = pending;
+    response->params.errorCode = errorCode;
 
     chppSendTimestampedResponseOrFail(&gWifiServiceContext.service,
                                       &gWifiServiceContext.requestScanAsync,
