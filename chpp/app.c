@@ -620,46 +620,22 @@ void chppAppInitWithClientServiceSet(
     struct ChppClientServiceSet clientServiceSet) {
   CHPP_NOT_NULL(appContext);
 
-  memset(appContext, 0, sizeof(*appContext));
-  chppAppInitTransient(appContext, transportContext, clientServiceSet);
-}
-
-void chppAppInitTransient(struct ChppAppState *appContext,
-                          struct ChppTransportState *transportContext,
-                          struct ChppClientServiceSet clientServiceSet) {
-  CHPP_NOT_NULL(appContext);
-  CHPP_NOT_NULL(transportContext);
-
   CHPP_LOGD("App Init");
 
-  // Don't reset entire ChppAppState to avoid clearing non-transient
-  // contents e.g. discovery mutex/condvar/states.
-  appContext->registeredServiceCount = 0;
-  memset(appContext->registeredServices, 0,
-         sizeof(appContext->registeredServices));
-  memset(appContext->registeredServiceContexts, 0,
-         sizeof(appContext->registeredServiceContexts));
-  appContext->registeredClientCount = 0;
-  memset(appContext->registeredClients, 0,
-         sizeof(appContext->registeredClients));
-  memset(appContext->registeredClientContexts, 0,
-         sizeof(appContext->registeredClientContexts));
-  memset(appContext->clientIndexOfServiceIndex, 0,
-         sizeof(appContext->clientIndexOfServiceIndex));
+  memset(appContext, 0, sizeof(*appContext));
 
   appContext->clientServiceSet = clientServiceSet;
   appContext->transportContext = transportContext;
 
   chppPalSystemApiInit(appContext);
 
-#ifdef CHPP_CLIENT_ENABLED_DISCOVERY
-  chppDiscoveryInit(appContext);
-#endif
 #ifdef CHPP_SERVICE_ENABLED
   chppRegisterCommonServices(appContext);
 #endif
+
 #ifdef CHPP_CLIENT_ENABLED
   chppRegisterCommonClients(appContext);
+  chppInitBasicClients(appContext);
 #endif
 }
 
@@ -667,13 +643,13 @@ void chppAppDeinit(struct ChppAppState *appContext) {
   CHPP_LOGD("App deinit");
 
 #ifdef CHPP_CLIENT_ENABLED
+  chppDeinitMatchedClients(appContext);
+  chppDeinitBasicClients(appContext);
   chppDeregisterCommonClients(appContext);
 #endif
+
 #ifdef CHPP_SERVICE_ENABLED
   chppDeregisterCommonServices(appContext);
-#endif
-#ifdef CHPP_CLIENT_ENABLED_DISCOVERY
-  chppDiscoveryDeinit(appContext);
 #endif
 
   chppPalSystemApiDeinit(appContext);
@@ -728,10 +704,9 @@ void chppAppProcessRxReset(struct ChppAppState *context) {
         ChppNotifierFunction *ResetNotifierFunction =
             chppGetClientResetNotifierFunction(context, clientIndex);
 
-        CHPP_LOGD(
-            "Client #%" PRIu8 " (H#%d) reset notifier %s", clientIndex,
-            CHPP_SERVICE_HANDLE_OF_INDEX(i),
-            (ResetNotifierFunction == NULL) ? "is unsupported" : "starting");
+        CHPP_LOGD("Client #%" PRIu8 " (H#%d) reset notifier found=%d",
+                  clientIndex, CHPP_SERVICE_HANDLE_OF_INDEX(i),
+                  (ResetNotifierFunction != NULL));
 
         if (ResetNotifierFunction != NULL) {
           ResetNotifierFunction(context->registeredClientContexts[clientIndex]);
@@ -745,14 +720,17 @@ void chppAppProcessRxReset(struct ChppAppState *context) {
     ChppNotifierFunction *ResetNotifierFunction =
         chppGetServiceResetNotifierFunction(context, i);
 
-    CHPP_LOGD("Service #%" PRIu8 " (H#%d) reset notifier %s", i,
-              CHPP_SERVICE_HANDLE_OF_INDEX(i),
-              (ResetNotifierFunction == NULL) ? "is unsupported" : "starting");
+    CHPP_LOGD("Service #%" PRIu8 " (H#%d) reset notifier found=%d", i,
+              CHPP_SERVICE_HANDLE_OF_INDEX(i), (ResetNotifierFunction != NULL));
 
     if (ResetNotifierFunction != NULL) {
       ResetNotifierFunction(context->registeredServiceContexts[i]);
     }
   }
+
+#ifdef CHPP_CLIENT_ENABLED_TIMESYNC
+  chppTimesyncClientReset(context);
+#endif
 }
 
 void chppUuidToStr(const uint8_t uuid[CHPP_SERVICE_UUID_LEN],

@@ -93,6 +93,7 @@ SLPI_SRCS += platform/shared/chre_api_audio.cc
 SLPI_SRCS += platform/shared/chre_api_core.cc
 SLPI_SRCS += platform/shared/chre_api_gnss.cc
 SLPI_SRCS += platform/shared/chre_api_re.cc
+SLPI_SRCS += platform/shared/chre_api_user_settings.cc
 SLPI_SRCS += platform/shared/chre_api_version.cc
 SLPI_SRCS += platform/shared/chre_api_wifi.cc
 SLPI_SRCS += platform/shared/chre_api_wwan.cc
@@ -180,6 +181,7 @@ SLPI_QSH_SRCS += platform/slpi/qsh/qsh_shim.cc
 ifeq ($(CHRE_USE_BUFFERED_LOGGING), true)
 SLPI_QSH_SRCS += platform/shared/log_buffer.cc
 SLPI_QSH_SRCS += platform/shared/log_buffer_manager.cc
+SLPI_QSH_SRCS += platform/slpi/log_buffer_manager.cc
 endif
 
 
@@ -210,6 +212,7 @@ SIM_SRCS += platform/shared/chre_api_core.cc
 SIM_SRCS += platform/shared/chre_api_gnss.cc
 SIM_SRCS += platform/shared/chre_api_re.cc
 SIM_SRCS += platform/shared/chre_api_sensor.cc
+SIM_SRCS += platform/shared/chre_api_user_settings.cc
 SIM_SRCS += platform/shared/chre_api_version.cc
 SIM_SRCS += platform/shared/chre_api_wifi.cc
 SIM_SRCS += platform/shared/chre_api_wwan.cc

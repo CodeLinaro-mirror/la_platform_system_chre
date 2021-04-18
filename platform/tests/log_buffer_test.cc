@@ -29,7 +29,7 @@ namespace chre {
 
 class TestLogBufferCallback : public LogBufferCallbackInterface {
  public:
-  void onLogsReady(LogBuffer * /*logBuffer*/) {
+  void onLogsReady() {
     // Do nothing
   }
 };
@@ -217,6 +217,70 @@ TEST(LogBuffer, TruncateLongLog) {
   // Should truncate the logs down to the kLogMaxSize value of 255 by the time
   // it is copied out.
   EXPECT_EQ(bytesCopied, 255);
+}
+
+TEST(LogBuffer, WouldCauseOverflowTest) {
+  char buffer[kDefaultBufferSize];
+  TestLogBufferCallback callback;
+  LogBuffer logBuffer(&callback, buffer, kDefaultBufferSize);
+
+  // With an empty buffer inerting one character should not overflow
+  // ASSERT because if this fails the next ASSERT statement is undefined most
+  // likely.
+  ASSERT_FALSE(logBuffer.logWouldCauseOverflow(1));
+
+  // This for loop adds 1000 bytes of data. There is 24 bytes of space left in
+  // the buffer after this loop.
+  for (size_t i = 0; i < 10; i++) {
+    std::string testLogStrStr(94, 'a');
+    const char *testLogStr = testLogStrStr.c_str();
+    logBuffer.handleLog(LogBufferLogLevel::INFO, 0, testLogStr);
+  }
+
+  std::string testLogStrStr(11, 'a');
+  const char *testLogStr = testLogStrStr.c_str();
+  // After this log entry there is room enough for a log of character size 1.
+  logBuffer.handleLog(LogBufferLogLevel::INFO, 0, testLogStr);
+
+  // There should be just enough space for this log
+  ASSERT_FALSE(logBuffer.logWouldCauseOverflow(1));
+
+  // Inserting any more than a one char log should cause overflow
+  ASSERT_TRUE(logBuffer.logWouldCauseOverflow(2));
+}
+
+TEST(LogBuffer, TransferTest) {
+  char buffer[kDefaultBufferSize];
+  const size_t kOutBufferSize = 10;
+  char outBuffer[kOutBufferSize];
+  size_t numLogsDropped;
+  TestLogBufferCallback callback;
+  LogBuffer logBufferFrom(&callback, buffer, kDefaultBufferSize);
+  LogBuffer logBufferTo(&callback, buffer, kDefaultBufferSize);
+
+  const char *str1 = "str1";
+  const char *str2 = "str2";
+  const char *str3 = "str3";
+
+  logBufferFrom.handleLog(LogBufferLogLevel::INFO, 0, str1);
+  logBufferFrom.handleLog(LogBufferLogLevel::INFO, 0, str2);
+  logBufferFrom.handleLog(LogBufferLogLevel::INFO, 0, str3);
+
+  logBufferFrom.transferTo(logBufferTo);
+
+  // The logs should have the text of each of the logs pushed onto the From
+  // buffer in FIFO ordering.
+  logBufferTo.copyLogs(outBuffer, kOutBufferSize, &numLogsDropped);
+  ASSERT_TRUE(strcmp(outBuffer + kBytesBeforeLogData, str1) == 0);
+  logBufferTo.copyLogs(outBuffer, kOutBufferSize, &numLogsDropped);
+  ASSERT_TRUE(strcmp(outBuffer + kBytesBeforeLogData, str2) == 0);
+  logBufferTo.copyLogs(outBuffer, kOutBufferSize, &numLogsDropped);
+  ASSERT_TRUE(strcmp(outBuffer + kBytesBeforeLogData, str3) == 0);
+
+  size_t bytesCopied =
+      logBufferTo.copyLogs(outBuffer, kOutBufferSize, &numLogsDropped);
+  // There should have been no logs left in the To buffer for that last copyLogs
+  ASSERT_EQ(bytesCopied, 0);
 }
 
 // TODO(srok): Add multithreaded tests
