@@ -58,9 +58,9 @@ void chppLoopbackClientInit(struct ChppAppState *context) {
 
   context->loopbackClientContext =
       chppMalloc(sizeof(struct ChppLoopbackClientState));
-
-  CHPP_NOT_NULL(context);
   CHPP_NOT_NULL(context->loopbackClientContext);
+  memset(context->loopbackClientContext, 0,
+         sizeof(struct ChppLoopbackClientState));
 
   context->loopbackClientContext->client.appContext = context;
   chppClientInit(&context->loopbackClientContext->client, CHPP_HANDLE_LOOPBACK);
@@ -87,8 +87,9 @@ bool chppDispatchLoopbackServiceResponse(struct ChppAppState *context,
   CHPP_NOT_NULL(context->loopbackClientContext);
   CHPP_NOT_NULL(context->loopbackClientContext->loopbackData);
 
-  chppClientTimestampResponse(&context->loopbackClientContext->runLoopbackTest,
-                              (const struct ChppAppHeader *)response);
+  CHPP_ASSERT(chppClientTimestampResponse(
+      &context->loopbackClientContext->runLoopbackTest,
+      (const struct ChppAppHeader *)response));
 
   context->loopbackClientContext->testResult.error = CHPP_APP_ERROR_NONE;
   context->loopbackClientContext->testResult.responseLen = len;
@@ -147,8 +148,7 @@ struct ChppLoopbackTestResult chppRunLoopbackTest(struct ChppAppState *context,
   CHPP_LOGI("Loopback test. payload len=%" PRIuSIZE ", request len=%" PRIuSIZE,
             len, len + CHPP_LOOPBACK_HEADER_LEN);
 
-  if (!chppWaitForDiscoveryComplete(context,
-                                    CHPP_DISCOVERY_DEFAULT_TIMEOUT_MS)) {
+  if (!chppWaitForDiscoveryComplete(context, CHPP_MSEC_PER_SEC /* 1s */)) {
     static const struct ChppLoopbackTestResult result = {
         .error = CHPP_APP_ERROR_NOT_READY,
     };

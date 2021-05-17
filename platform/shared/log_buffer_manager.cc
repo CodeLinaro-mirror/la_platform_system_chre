@@ -51,9 +51,9 @@ void LogBufferManager::flushLogs() {
   onLogsReady();
 }
 
-void LogBufferManager::onLogsSentToHost() {
+void LogBufferManager::onLogsSentToHost(bool success) {
   LockGuard<Mutex> lockGuard(mFlushLogsMutex);
-  onLogsSentToHostLocked();
+  onLogsSentToHostLocked(success);
 }
 
 void LogBufferManager::startSendLogsToHostLoop() {
@@ -72,6 +72,8 @@ void LogBufferManager::startSendLogsToHostLoop() {
           EventLoopManagerSingleton::get()->getHostCommsManager();
       preSecondaryBufferUse();
       if (mSecondaryLogBuffer.getBufferSize() == 0) {
+        // TODO (b/184178045): Transfer logs into the secondary buffer from
+        // primary if there is room.
         mPrimaryLogBuffer.transferTo(mSecondaryLogBuffer);
       }
       // If the primary buffer was not flushed to the secondary buffer then set
@@ -92,7 +94,7 @@ void LogBufferManager::startSendLogsToHostLoop() {
       }
     }
     if (!logWasSent) {
-      onLogsSentToHostLocked();
+      onLogsSentToHostLocked(false);
     }
   }
 }
@@ -140,10 +142,14 @@ LogBufferLogLevel LogBufferManager::chreToLogBufferLogLevel(
   }
 }
 
-void LogBufferManager::onLogsSentToHostLocked() {
-  mLogFlushToHostPending = mLogsBecameReadyWhileFlushPending;
+void LogBufferManager::onLogsSentToHostLocked(bool success) {
+  if (success) {
+    mSecondaryLogBuffer.reset();
+  }
+  // If there is a failure to send a log through do not try to send another
+  // one to avoid an infinite loop occurring
+  mLogFlushToHostPending = mLogsBecameReadyWhileFlushPending && success;
   mLogsBecameReadyWhileFlushPending = false;
-  mSecondaryLogBuffer.reset();
   if (mLogFlushToHostPending) {
     mSendLogsToHostCondition.notify_one();
   }

@@ -82,10 +82,6 @@ static void chppClearTxDatagramQueue(struct ChppTransportState *context);
 
 static void chppResetTransportContext(struct ChppTransportState *context);
 
-// TODO(b/178963854): remove once fixed
-extern void chreCheckFor178963854(void);
-void __attribute__((weak)) chreCheckFor178963854() {}
-
 /************************************************
  *  Private Functions
  ***********************************************/
@@ -328,12 +324,14 @@ static size_t chppConsumeFooter(struct ChppTransportState *context,
       chppRxAbortPacket(context);
 
     } else {
-      CHPP_LOGI("RX good packet. payload len=%" PRIu16 ", seq=%" PRIu8
-                ", ackSeq=%" PRIu8 ", flags=0x%" PRIx8 ", packetCode=0x%" PRIx8,
+      CHPP_LOGD("RX good packet. len=%" PRIu16 ", seq=%" PRIu8
+                ", ackSeq=%" PRIu8 ", flags=0x%" PRIx8 ", code=0x%" PRIx8,
                 context->rxHeader.length, context->rxHeader.seq,
                 context->rxHeader.ackSeq, context->rxHeader.flags,
                 context->rxHeader.packetCode);
 
+      context->rxStatus.lastGoodPacketTimeMs =
+          (uint32_t)(chppGetCurrentTimeNs() / CHPP_NSEC_PER_MSEC);
       context->rxStatus.receivedPacketCode = context->rxHeader.packetCode;
       chppRegisterRxAck(context);
 
@@ -588,7 +586,8 @@ static bool chppRxChecksumIsOk(const struct ChppTransportState *context) {
     CHPP_LOGE("Rx BAD checksum: footer=0x%" PRIx32 ", calc=0x%" PRIx32
               ", len=%" PRIuSIZE,
               context->rxFooter.checksum, crc,
-              context->rxHeader.length + sizeof(struct ChppTransportHeader));
+              (size_t)(context->rxHeader.length +
+                       sizeof(struct ChppTransportHeader)));
   }
 
   return (context->rxFooter.checksum == crc);
@@ -652,6 +651,10 @@ static void chppRegisterRxAck(struct ChppTransportState *context) {
               .length);
 
       context->rxStatus.receivedAckSeq = rxAckSeq;
+      if (context->txStatus.retxCount > 1) {
+        CHPP_LOGW("Packet retx'd %" PRIuSIZE " times (seq %" PRIu8 ")",
+                  context->txStatus.retxCount, context->rxHeader.seq);
+      }
       context->txStatus.retxCount = 0;
 
       // Process and if necessary pop from Tx datagram queue
@@ -928,7 +931,7 @@ static void chppTransportDoWork(struct ChppTransportState *context) {
   chppMutexUnlock(&context->mutex);
 
   if (havePacketForLinkLayer) {
-    CHPP_LOGI("TX->Link: len=%" PRIuSIZE " flags=0x%" PRIx8 " code=0x%" PRIx8
+    CHPP_LOGD("TX->Link: len=%" PRIuSIZE " flags=0x%" PRIx8 " code=0x%" PRIx8
               " ackSeq=%" PRIu8 " seq=%" PRIu8 " payloadLen=%" PRIu16
               " pending=%" PRIu8,
               context->pendingTxPacket.length, txHeader->flags,
@@ -945,8 +948,6 @@ static void chppTransportDoWork(struct ChppTransportState *context) {
       chppLinkSendDoneCb(&context->linkParams, error);
     }
   }
-
-  chreCheckFor178963854();  // TODO(b/178963854): remove once fixed
 }
 
 /**
@@ -962,6 +963,24 @@ static void chppAppendToPendingTxPacket(struct PendingTxPacket *packet,
   CHPP_ASSERT(packet->length + len <= sizeof(packet->payload));
   memcpy(&packet->payload[packet->length], buf, len);
   packet->length += len;
+}
+
+/**
+ * @return A human readable form of the packet attribution.
+ */
+static const char *chppGetPacketAttrStr(uint8_t packetCode) {
+  switch (CHPP_TRANSPORT_GET_ATTR(packetCode)) {
+    case CHPP_TRANSPORT_ATTR_RESET:
+      return "(RESET)";
+    case CHPP_TRANSPORT_ATTR_RESET_ACK:
+      return "(RESET-ACK)";
+    case CHPP_TRANSPORT_ATTR_LOOPBACK_REQUEST:
+      return "(LOOP-REQ)";
+    case CHPP_TRANSPORT_ATTR_LOOPBACK_RESPONSE:
+      return "(LOOP-RES)";
+    default:
+      return "";
+  }
 }
 
 /**
@@ -990,27 +1009,25 @@ static bool chppEnqueueTxDatagram(struct ChppTransportState *context,
     CHPP_DEBUG_ASSERT(false);
 
   } else {
-    uint8_t *handle = buf;
-
-    if (len < sizeof(struct ChppAppHeader)) {
-      CHPP_LOGI("Enqueue TX: code=0x%" PRIx8 " len=%" PRIuSIZE " H#%" PRIu8
+    if ((len < sizeof(struct ChppAppHeader)) ||
+        (CHPP_TRANSPORT_GET_ATTR(packetCode) != 0)) {
+      CHPP_LOGI("Enqueue TX: code=0x%" PRIx8 "%s len=%" PRIuSIZE
                 " pending=%" PRIu8,
-                packetCode, len, *handle,
+                packetCode, chppGetPacketAttrStr(packetCode), len,
                 (uint8_t)(context->txDatagramQueue.pending + 1));
     } else {
       struct ChppAppHeader *header = buf;
-      CHPP_LOGI("Enqueue TX: code=0x%" PRIx8 " len=%" PRIuSIZE " H#%" PRIu8
-                " type=0x%" PRIx8 " ID=%" PRIu8 " err=%" PRIu8 " cmd=0x%" PRIx16
-                " pending=%" PRIu8,
-                packetCode, len, header->handle, header->type,
-                header->transaction, header->error, header->command,
-                (uint8_t)(context->txDatagramQueue.pending + 1));
+      CHPP_LOGI(
+          "Enqueue TX: len=%" PRIuSIZE " H#%" PRIu8 " type=0x%" PRIx8
+          " ID=%" PRIu8 " err=%" PRIu8 " cmd=0x%" PRIx16 " pending=%" PRIu8,
+          len, header->handle, header->type, header->transaction, header->error,
+          header->command, (uint8_t)(context->txDatagramQueue.pending + 1));
     }
 
     chppMutexLock(&context->mutex);
 
     if (context->txDatagramQueue.pending >= CHPP_TX_DATAGRAM_QUEUE_LEN) {
-      CHPP_LOGE("Cannot enqueue TX datagram: H#%" PRIu8, *handle);
+      CHPP_LOGE("Cannot enqueue TX datagram");
 
     } else {
       uint16_t end =
@@ -1102,12 +1119,14 @@ static void chppReset(struct ChppTransportState *transportContext,
       transportContext->rxHeader.packetCode;
   transportContext->rxStatus.expectedSeq = transportContext->rxHeader.seq + 1;
 
-  // Send reset-ACK
+  // Send reset or reset-ACK
   chppMutexUnlock(&transportContext->mutex);
   chppTransportSendReset(transportContext, resetType, error);
 
   // Inform the App Layer
-  chppAppProcessRxReset(appContext);
+  if (resetType == CHPP_TRANSPORT_ATTR_RESET_ACK) {
+    chppAppProcessReset(appContext);
+  }
 }
 
 /************************************************
@@ -1169,6 +1188,9 @@ bool chppRxDataCb(struct ChppTransportState *context, const uint8_t *buf,
 
   CHPP_LOGD("RX %" PRIuSIZE " bytes: state=%" PRIu8, len,
             context->rxStatus.state);
+  context->rxStatus.lastDataTimeMs =
+      (uint32_t)(chppGetCurrentTimeNs() / CHPP_NSEC_PER_MSEC);
+  context->rxStatus.numTotalDataBytes += len;
 
   size_t consumed = 0;
   while (consumed < len) {
@@ -1350,7 +1372,6 @@ bool chppWorkThreadHandleSignal(struct ChppTransportState *context,
         context->resetState = CHPP_RESET_STATE_PERMANENT_FAILURE;
         chppClearTxDatagramQueue(context);
       }
-      chreCheckFor178963854();  // TODO(b/178963854): remove once fixed
     }
   }
 
@@ -1359,7 +1380,6 @@ bool chppWorkThreadHandleSignal(struct ChppTransportState *context,
                            signals & CHPP_TRANSPORT_SIGNAL_PLATFORM_MASK);
   }
 
-  chreCheckFor178963854();  // TODO(b/178963854): remove once fixed
   return true;
 }
 
@@ -1390,7 +1410,6 @@ void chppLinkSendDoneCb(struct ChppPlatformLinkParameters *params,
 void chppDatagramProcessDoneCb(struct ChppTransportState *context,
                                uint8_t *buf) {
   UNUSED_VAR(context);
-  chreCheckFor178963854();  // TODO(b/178963854): remove once fixed
 
   CHPP_FREE_AND_NULLIFY(buf);
 }
@@ -1502,9 +1521,9 @@ void chppTransportSendReset(struct ChppTransportState *context,
 
   // Send out the reset datagram
   if (resetType == CHPP_TRANSPORT_ATTR_RESET_ACK) {
-    CHPP_LOGI("Sending RESET-ACK");
+    CHPP_LOGD("Sending RESET-ACK");
   } else {
-    CHPP_LOGI("Sending RESET");
+    CHPP_LOGD("Sending RESET");
   }
 
   if (resetType == CHPP_TRANSPORT_ATTR_RESET_ACK) {

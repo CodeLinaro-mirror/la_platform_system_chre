@@ -35,20 +35,33 @@
 
 namespace {
 
-constexpr uint32_t kNanoappPermissions =
-    0
+constexpr uint32_t kNanoappPermissions = 0
+// DO NOT USE this macro outside of specific CHQTS nanoapps. This is only used
+// to allow testing of invalid permission declarations.
+#ifdef CHRE_TEST_NANOAPP_PERMS
+                                         | CHRE_TEST_NANOAPP_PERMS
+#else
 #ifdef CHRE_NANOAPP_USES_AUDIO
-    | static_cast<uint32_t>(chre::NanoappPermissions::CHRE_PERMS_AUDIO)
+                                         | static_cast<uint32_t>(
+                                               chre::NanoappPermissions::
+                                                   CHRE_PERMS_AUDIO)
 #endif
 #ifdef CHRE_NANOAPP_USES_GNSS
-    | static_cast<uint32_t>(chre::NanoappPermissions::CHRE_PERMS_GNSS)
+                                         | static_cast<uint32_t>(
+                                               chre::NanoappPermissions::
+                                                   CHRE_PERMS_GNSS)
 #endif
 #ifdef CHRE_NANOAPP_USES_WIFI
-    | static_cast<uint32_t>(chre::NanoappPermissions::CHRE_PERMS_WIFI)
+                                         | static_cast<uint32_t>(
+                                               chre::NanoappPermissions::
+                                                   CHRE_PERMS_WIFI)
 #endif
 #ifdef CHRE_NANOAPP_USES_WWAN
-    | static_cast<uint32_t>(chre::NanoappPermissions::CHRE_PERMS_WWAN)
+                                         | static_cast<uint32_t>(
+                                               chre::NanoappPermissions::
+                                                   CHRE_PERMS_WWAN)
 #endif
+#endif  // CHRE_TEST_NANOAPP_PERMS
     ;
 
 #if defined(CHRE_SLPI_UIMG_ENABLED) || defined(CHRE_TCM_ENABLED)
@@ -292,6 +305,39 @@ void chreDebugDumpLog(const char *formatStr, ...) {
     va_start(args, formatStr);
     fptr(formatStr, args);
     va_end(args);
+  }
+}
+
+WEAK_SYMBOL
+bool chreSendMessageWithPermissions(void *message, size_t messageSize,
+                                    uint32_t messageType, uint16_t hostEndpoint,
+                                    uint32_t messagePermissions,
+                                    chreMessageFreeFunction *freeCallback) {
+  auto *fptr = CHRE_NSL_LAZY_LOOKUP(chreSendMessageWithPermissions);
+  if (fptr != nullptr) {
+    return fptr(message, messageSize, messageType, hostEndpoint,
+                messagePermissions, freeCallback);
+  } else {
+    return chreSendMessageToHostEndpoint(message, messageSize, messageType,
+                                         hostEndpoint, freeCallback);
+  }
+}
+
+WEAK_SYMBOL
+int8_t chreUserSettingGetState(uint8_t setting) {
+  int8_t settingState = CHRE_USER_SETTING_STATE_UNKNOWN;
+  auto *fptr = CHRE_NSL_LAZY_LOOKUP(chreUserSettingGetState);
+  if (fptr != nullptr) {
+    settingState = fptr(setting);
+  }
+  return settingState;
+}
+
+WEAK_SYMBOL
+void chreUserSettingConfigureEvents(uint8_t setting, bool enable) {
+  auto *fptr = CHRE_NSL_LAZY_LOOKUP(chreUserSettingConfigureEvents);
+  if (fptr != nullptr) {
+    fptr(setting, enable);
   }
 }
 
