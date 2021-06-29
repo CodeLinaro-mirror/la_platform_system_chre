@@ -231,6 +231,8 @@ static enum ChppAppErrorCode chppDispatchGnssRequest(void *serviceContext,
 static enum ChppAppErrorCode chppGnssServiceOpen(
     struct ChppGnssServiceState *gnssServiceContext,
     struct ChppAppHeader *requestHeader) {
+  enum ChppAppErrorCode error = CHPP_APP_ERROR_NONE;
+
   static const struct chrePalGnssCallbacks palCallbacks = {
       .requestStateResync = chppGnssServiceRequestStateResyncCallback,
       .locationStatusChangeCallback =
@@ -241,23 +243,14 @@ static enum ChppAppErrorCode chppGnssServiceOpen(
       .measurementEventCallback = chppGnssServiceMeasurementEventCallback,
   };
 
-  enum ChppAppErrorCode error = CHPP_APP_ERROR_NONE;
-
-  if (gnssServiceContext->service.openState == CHPP_OPEN_STATE_OPENED) {
-    CHPP_LOGE("GNSS service already open");
-    CHPP_DEBUG_ASSERT(false);
-    error = CHPP_APP_ERROR_INVALID_COMMAND;
-
-  } else if (!gnssServiceContext->api->open(
-                 gnssServiceContext->service.appContext->systemApi,
-                 &palCallbacks)) {
-    CHPP_LOGE("GNSS PAL open failed");
-    CHPP_DEBUG_ASSERT(false);
+  if (!gnssServiceContext->api->open(
+          gnssServiceContext->service.appContext->systemApi, &palCallbacks)) {
     error = CHPP_APP_ERROR_BEYOND_CHPP;
+    CHPP_LOGE("CHPP GNSS PAL API initialization failed");
+    CHPP_DEBUG_ASSERT(false);
 
   } else {
-    CHPP_LOGI("GNSS service opened");
-    gnssServiceContext->service.openState = CHPP_OPEN_STATE_OPENED;
+    CHPP_LOGI("CHPP GNSS service initialized");
 
     struct ChppAppHeader *response =
         chppAllocServiceResponseFixed(requestHeader, struct ChppAppHeader);
@@ -290,9 +283,7 @@ static enum ChppAppErrorCode chppGnssServiceClose(
   enum ChppAppErrorCode error = CHPP_APP_ERROR_NONE;
 
   gnssServiceContext->api->close();
-  gnssServiceContext->service.openState = CHPP_OPEN_STATE_CLOSED;
-
-  CHPP_LOGI("GNSS service closed");
+  CHPP_LOGI("CHPP GNSS service deinitialized");
 
   struct ChppAppHeader *response =
       chppAllocServiceResponseFixed(requestHeader, struct ChppAppHeader);
@@ -367,11 +358,9 @@ static enum ChppAppErrorCode chppGnssServiceGetCapabilities(
 /**
  * Start/stop/modify the GNSS location session.
  *
- * This function returns an error code synchronously.
- * A subsequent call to chppGnssServiceLocationStatusChangeCallback() will be
- * used to communicate the result of this request (as a service response).
- * A subsequent call to chppGnssServiceLocationEventCallback() will be used to
- * communicate the location fixes (as service notifications).
+ * This function returns an error code synchronously. A subsequent call to
+ * chppGnssServiceLocationEventCallback() will be used to communicate the
+ * location fixes.
  *
  * @param serviceContext Maintains status for each service instance.
  * @param requestHeader App layer header of the request.
@@ -406,11 +395,9 @@ static enum ChppAppErrorCode chppGnssServiceControlLocationSession(
 /**
  * Start/stop/modify the raw GNSS measurement session.
  *
- * This function returns an error code synchronously.
- * A subsequent call to chppGnssServiceMeasurementStatusChangeCallback() will be
- * used to communicate the result of this request (as a service response).
- * A subsequent call to chppGnssServiceMeasurementEventCallback() will be used
- * to communicate the measurements (as service notifications).
+ * This function returns an error code synchronously. A subsequent call to
+ * chppGnssServiceMeasurementEventCallback() will be used to communicate the
+ * location fixes.
  *
  * @param serviceContext Maintains status for each service instance.
  * @param requestHeader App layer header of the request.
@@ -445,9 +432,9 @@ static enum ChppAppErrorCode chppGnssServiceControlMeasurementSession(
  * Configures whether to opportunistically deliver any location fixes produced
  * for other clients of the GNSS engine.
  *
- * This function returns an error code synchronously.
- * A subsequent call to chppGnssServiceLocationEventCallback() will be used to
- * communicate the location fixes (as service notifications).
+ * This function returns an error code synchronously. A subsequent call to
+ * chppGnssServiceLocationEventCallback() will be used to communicate the
+ * location fixes.
  *
  * @param serviceContext Maintains status for each service instance.
  * @param requestHeader App layer header of the request.
@@ -471,21 +458,6 @@ static enum ChppAppErrorCode chppGnssServiceConfigurePassiveLocationListener(
     if (!gnssServiceContext->api->configurePassiveLocationListener(
             parameters->enable)) {
       error = CHPP_APP_ERROR_UNSPECIFIED;
-
-    } else {
-      struct ChppAppHeader *response =
-          chppAllocServiceResponseFixed(requestHeader, struct ChppAppHeader);
-      size_t responseLen = sizeof(*response);
-
-      if (response == NULL) {
-        CHPP_LOG_OOM();
-        error = CHPP_APP_ERROR_OOM;
-      } else {
-        chppSendTimestampedResponseOrFail(
-            &gnssServiceContext->service,
-            &gnssServiceContext->configurePassiveLocationListener, response,
-            responseLen);
-      }
     }
   }
 

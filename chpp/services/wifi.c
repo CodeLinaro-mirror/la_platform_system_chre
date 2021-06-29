@@ -237,21 +237,14 @@ static enum ChppAppErrorCode chppWifiServiceOpen(
 
   enum ChppAppErrorCode error = CHPP_APP_ERROR_NONE;
 
-  if (wifiServiceContext->service.openState == CHPP_OPEN_STATE_OPENED) {
-    CHPP_LOGE("WiFi service already open");
-    CHPP_DEBUG_ASSERT(false);
-    error = CHPP_APP_ERROR_INVALID_COMMAND;
-
-  } else if (!wifiServiceContext->api->open(
-                 wifiServiceContext->service.appContext->systemApi,
-                 &palCallbacks)) {
-    CHPP_LOGE("WiFi PAL open failed");
+  if (!wifiServiceContext->api->open(
+          wifiServiceContext->service.appContext->systemApi, &palCallbacks)) {
+    CHPP_LOGE("CHPP WiFi PAL API initialization failed");
     CHPP_DEBUG_ASSERT(false);
     error = CHPP_APP_ERROR_BEYOND_CHPP;
 
   } else {
-    CHPP_LOGI("WiFi service opened");
-    wifiServiceContext->service.openState = CHPP_OPEN_STATE_OPENED;
+    CHPP_LOGI("CHPP WiFi service initialized");
 
     struct ChppAppHeader *response =
         chppAllocServiceResponseFixed(requestHeader, struct ChppAppHeader);
@@ -284,9 +277,7 @@ static enum ChppAppErrorCode chppWifiServiceClose(
   enum ChppAppErrorCode error = CHPP_APP_ERROR_NONE;
 
   wifiServiceContext->api->close();
-  wifiServiceContext->service.openState = CHPP_OPEN_STATE_CLOSED;
-
-  CHPP_LOGI("WiFi service closed");
+  CHPP_LOGI("CHPP WiFi service deinitialized");
 
   struct ChppAppHeader *response =
       chppAllocServiceResponseFixed(requestHeader, struct ChppAppHeader);
@@ -361,9 +352,9 @@ static enum ChppAppErrorCode chppWifiServiceGetCapabilities(
  * Configures whether scanEventCallback receives unsolicited scan results, i.e.
  * the results of scans not performed at the request of CHRE.
  *
- * This function returns an error code synchronously.
- * A subsequent call to chppWifiServiceScanMonitorStatusChangeCallback() will be
- * used to communicate the result of this request (as a service response).
+ * This function returns an error code synchronously. A subsequent call to
+ * chppWifiServiceScanMonitorStatusChangeCallback() will be used to communicate
+ * the result of the operation.
  *
  * @param serviceContext Maintains status for each service instance.
  * @param requestHeader App layer header of the request.
@@ -394,11 +385,9 @@ static enum ChppAppErrorCode chppWifiServiceConfigureScanMonitorAsync(
  * Request that the WiFi chipset perform a scan, or deliver results from its
  * cache if the parameters allow for it.
  *
- * This function returns an error code synchronously.
- * A subsequent call to chppWifiServiceScanResponseCallback() will be used to
- * communicate the result of this request (as a service response).
- * A subsequent call to chppWifiServiceScanEventCallback() will be used to
- * communicate the scan results (as a service notification).
+ * This function returns an error code synchronously. A subsequent call to
+ * chppWifiServiceScanEventCallback() will be used to communicate the scan
+ * results.
  *
  * @param serviceContext Maintains status for each service instance.
  * @param requestHeader App layer header of the request.
@@ -423,20 +412,8 @@ static enum ChppAppErrorCode chppWifiServiceRequestScanAsync(
         len);
     error = CHPP_APP_ERROR_INVALID_ARG;
 
-  } else {
-    if (!wifiServiceContext->api->requestScan(chre)) {
-      error = CHPP_APP_ERROR_UNSPECIFIED;
-    }
-
-    if (chre->frequencyListLen > 0) {
-      void *frequencyList = CHPP_CONST_CAST_POINTER(chre->frequencyList);
-      CHPP_FREE_AND_NULLIFY(frequencyList);
-    }
-    if (chre->ssidListLen > 0) {
-      void *ssidList = CHPP_CONST_CAST_POINTER(chre->ssidList);
-      CHPP_FREE_AND_NULLIFY(ssidList);
-    }
-    CHPP_FREE_AND_NULLIFY(chre);
+  } else if (!wifiServiceContext->api->requestScan(chre)) {
+    error = CHPP_APP_ERROR_UNSPECIFIED;
   }
 
   return error;
@@ -446,9 +423,9 @@ static enum ChppAppErrorCode chppWifiServiceRequestScanAsync(
  * Request that the WiFi chipset perform RTT ranging against a set of access
  * points specified in params.
  *
- * This function returns an error code synchronously.
- * A subsequent call to chppWifiServiceRangingEventCallback() will be used to
- * communicate the ranging results (as a service notification).
+ * This function returns an error code synchronously. A subsequent call to
+ * chppWifiServiceRangingEventCallback() will be used to communicate the
+ * result of the operation
  *
  * @param serviceContext Maintains status for each service instance.
  * @param requestHeader App layer header of the request.
@@ -473,30 +450,8 @@ static enum ChppAppErrorCode chppWifiServiceRequestRangingAsync(
         len);
     error = CHPP_APP_ERROR_INVALID_ARG;
 
-  } else {
-    if (!wifiServiceContext->api->requestRanging(chre)) {
-      error = CHPP_APP_ERROR_UNSPECIFIED;
-
-    } else {
-      struct ChppAppHeader *response =
-          chppAllocServiceResponseFixed(requestHeader, struct ChppAppHeader);
-      size_t responseLen = sizeof(*response);
-
-      if (response == NULL) {
-        CHPP_LOG_OOM();
-        error = CHPP_APP_ERROR_OOM;
-      } else {
-        chppSendTimestampedResponseOrFail(
-            &wifiServiceContext->service,
-            &wifiServiceContext->requestRangingAsync, response, responseLen);
-      }
-    }
-
-    if (chre->targetListLen > 0) {
-      void *targetList = CHPP_CONST_CAST_POINTER(chre->targetList);
-      CHPP_FREE_AND_NULLIFY(targetList);
-    }
-    CHPP_FREE_AND_NULLIFY(chre);
+  } else if (!wifiServiceContext->api->requestRanging(chre)) {
+    error = CHPP_APP_ERROR_UNSPECIFIED;
   }
 
   return error;
@@ -571,7 +526,7 @@ static void chppWifiServiceScanResponseCallback(bool pending,
 }
 
 /**
- * PAL callback with WiFi scan results.
+ * PAL callback with WiFi scan result.
  *
  * @param event Scan result data.
  */

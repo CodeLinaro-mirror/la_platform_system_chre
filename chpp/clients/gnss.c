@@ -58,27 +58,6 @@ static void chppGnssClientNotifyMatch(void *clientContext);
  ***********************************************/
 
 /**
- * Structure to maintain state for the GNSS client and its Request/Response
- * (RR) functionality.
- */
-struct ChppGnssClientState {
-  struct ChppClientState client;     // GNSS client state
-  const struct chrePalGnssApi *api;  // GNSS PAL API
-
-  struct ChppRequestResponseState rRState[CHPP_GNSS_CLIENT_REQUEST_MAX + 1];
-
-  uint32_t capabilities;           // Cached GetCapabilities result
-  bool requestStateResyncPending;  // requestStateResync() is waiting to be
-                                   // processed
-};
-
-// Note: This global definition of gGnssClientContext supports only one
-// instance of the CHPP GNSS client at a time.
-struct ChppGnssClientState gGnssClientContext;
-static const struct chrePalSystemApi *gSystemApi;
-static const struct chrePalGnssCallbacks *gCallbacks;
-
-/**
  * Configuration parameters for this client
  */
 static const struct ChppClient kGnssClientConfig = {
@@ -107,15 +86,39 @@ static const struct ChppClient kGnssClientConfig = {
     // Service notification dispatch function pointer
     .deinitFunctionPtr = &chppGnssClientDeinit,
 
-    // Pointer to array of request-response states
-    .rRStates = gGnssClientContext.rRState,
-
-    // Number of request-response states in the rRStates array.
-    .rRStateCount = ARRAY_SIZE(gGnssClientContext.rRState),
-
     // Min length is the entire header
     .minLength = sizeof(struct ChppAppHeader),
 };
+
+/**
+ * Structure to maintain state for the GNSS client and its Request/Response
+ * (RR) functionality.
+ */
+struct ChppGnssClientState {
+  struct ChppClientState client;     // GNSS client state
+  const struct chrePalGnssApi *api;  // GNSS PAL API
+
+  struct ChppRequestResponseState open;             // Service init state
+  struct ChppRequestResponseState close;            // Service deinit state
+  struct ChppRequestResponseState getCapabilities;  // Get Capabilities state
+  struct ChppRequestResponseState
+      controlLocationSession;  // Control Location Session state
+  struct ChppRequestResponseState
+      controlMeasurementSession;  // Control Measurement Session state
+  struct ChppRequestResponseState
+      passiveLocationListener;  // PassiveLocationListener state
+
+  uint32_t capabilities;  // Cached GetCapabilities result
+
+  // True if requestStateResync() is waiting to be processed
+  bool requestStateResyncPending;
+};
+
+// Note: This global definition of gGnssClientContext supports only one
+// instance of the CHPP GNSS client at a time.
+struct ChppGnssClientState gGnssClientContext;
+static const struct chrePalSystemApi *gSystemApi;
+static const struct chrePalGnssCallbacks *gCallbacks;
 
 /************************************************
  *  Prototypes
@@ -179,55 +182,61 @@ static enum ChppAppErrorCode chppDispatchGnssResponse(void *clientContext,
       (struct ChppGnssClientState *)clientContext;
   enum ChppAppErrorCode error = CHPP_APP_ERROR_NONE;
 
-  if (rxHeader->command > CHPP_GNSS_CLIENT_REQUEST_MAX) {
-    error = CHPP_APP_ERROR_INVALID_COMMAND;
-
-  } else if (!chppClientTimestampResponse(
-                 &gnssClientContext->client,
-                 &gnssClientContext->rRState[rxHeader->command], rxHeader)) {
-    error = CHPP_APP_ERROR_UNEXPECTED_RESPONSE;
-
-  } else {
-    switch (rxHeader->command) {
-      case CHPP_GNSS_OPEN: {
+  switch (rxHeader->command) {
+    case CHPP_GNSS_OPEN: {
+      if (chppClientTimestampResponse(&gnssClientContext->open, rxHeader)) {
         chppClientProcessOpenResponse(&gnssClientContext->client, buf, len);
         if (gnssClientContext->requestStateResyncPending) {
           gCallbacks->requestStateResync();
           gnssClientContext->requestStateResyncPending = false;
         }
-        break;
       }
+      break;
+    }
 
-      case CHPP_GNSS_CLOSE: {
+    case CHPP_GNSS_CLOSE: {
+      if (chppClientTimestampResponse(&gnssClientContext->close, rxHeader)) {
         chppGnssCloseResult(gnssClientContext, buf, len);
-        break;
       }
+      break;
+    }
 
-      case CHPP_GNSS_GET_CAPABILITIES: {
+    case CHPP_GNSS_GET_CAPABILITIES: {
+      if (chppClientTimestampResponse(&gnssClientContext->getCapabilities,
+                                      rxHeader)) {
         chppGnssGetCapabilitiesResult(gnssClientContext, buf, len);
-        break;
       }
+      break;
+    }
 
-      case CHPP_GNSS_CONTROL_LOCATION_SESSION: {
+    case CHPP_GNSS_CONTROL_LOCATION_SESSION: {
+      if (chppClientTimestampResponse(
+              &gnssClientContext->controlLocationSession, rxHeader)) {
         chppGnssControlLocationSessionResult(gnssClientContext, buf, len);
-        break;
       }
+      break;
+    }
 
-      case CHPP_GNSS_CONTROL_MEASUREMENT_SESSION: {
+    case CHPP_GNSS_CONTROL_MEASUREMENT_SESSION: {
+      if (chppClientTimestampResponse(
+              &gnssClientContext->controlMeasurementSession, rxHeader)) {
         chppGnssControlMeasurementSessionResult(gnssClientContext, buf, len);
-        break;
       }
+      break;
+    }
 
-      case CHPP_GNSS_CONFIGURE_PASSIVE_LOCATION_LISTENER: {
+    case CHPP_GNSS_CONFIGURE_PASSIVE_LOCATION_LISTENER: {
+      if (chppClientTimestampResponse(
+              &gnssClientContext->passiveLocationListener, rxHeader)) {
         chppGnssConfigurePassiveLocationListenerResult(gnssClientContext, buf,
                                                        len);
-        break;
       }
+      break;
+    }
 
-      default: {
-        error = CHPP_APP_ERROR_INVALID_COMMAND;
-        break;
-      }
+    default: {
+      error = CHPP_APP_ERROR_INVALID_COMMAND;
+      break;
     }
   }
 
@@ -327,8 +336,7 @@ static void chppGnssClientNotifyReset(void *clientContext) {
   } else {
     CHPP_LOGI("GNSS client reopening");
     chppClientSendOpenRequest(&gGnssClientContext.client,
-                              &gGnssClientContext.rRState[CHPP_GNSS_OPEN],
-                              CHPP_GNSS_OPEN,
+                              &gGnssClientContext.open, CHPP_GNSS_OPEN,
                               /*reopen=*/true);
   }
 }
@@ -345,8 +353,7 @@ static void chppGnssClientNotifyMatch(void *clientContext) {
   if (gnssClientContext->client.openState == CHPP_OPEN_STATE_PSEUDO_OPEN) {
     CHPP_LOGD("Previously pseudo-open GNSS client reopening");
     chppClientSendOpenRequest(&gGnssClientContext.client,
-                              &gGnssClientContext.rRState[CHPP_GNSS_OPEN],
-                              CHPP_GNSS_OPEN,
+                              &gGnssClientContext.open, CHPP_GNSS_OPEN,
                               /*reopen=*/true);
   }
 }
@@ -423,10 +430,10 @@ static void chppGnssControlLocationSessionResult(
     CHPP_LOGE("ControlLocation failed at service err=%" PRIu8, rxHeader->error);
     if (rxHeader->error == CHPP_APP_ERROR_NONE) {
       CHPP_LOGE("Missing err");
-      rxHeader->error = CHPP_APP_ERROR_INVALID_LENGTH;
+    } else {
+      // TODO (b/182309999): Remove else and always call
+      gCallbacks->locationStatusChangeCallback(false, CHRE_ERROR);
     }
-    gCallbacks->locationStatusChangeCallback(
-        false, chppAppErrorToChreError(rxHeader->error));
 
   } else {
     struct ChppGnssControlLocationSessionResponse *result =
@@ -463,10 +470,10 @@ static void chppGnssControlMeasurementSessionResult(
     CHPP_LOGE("Measurement failed at service err=%" PRIu8, rxHeader->error);
     if (rxHeader->error == CHPP_APP_ERROR_NONE) {
       CHPP_LOGE("Missing err");
-      rxHeader->error = CHPP_APP_ERROR_INVALID_LENGTH;
+    } else {
+      // TODO (b/182309999): Remove else and always call
+      gCallbacks->measurementStatusChangeCallback(false, CHRE_ERROR);
     }
-    gCallbacks->measurementStatusChangeCallback(
-        false, chppAppErrorToChreError(rxHeader->error));
 
   } else {
     struct ChppGnssControlMeasurementSessionResponse *result =
@@ -612,10 +619,9 @@ static bool chppGnssClientOpen(const struct chrePalSystemApi *systemApi,
 
   if (chppWaitForDiscoveryComplete(gGnssClientContext.client.appContext,
                                    CHPP_GNSS_DISCOVERY_TIMEOUT_MS)) {
-    result = chppClientSendOpenRequest(
-        &gGnssClientContext.client, &gGnssClientContext.rRState[CHPP_GNSS_OPEN],
-        CHPP_GNSS_OPEN,
-        /*reopen=*/false);
+    result = chppClientSendOpenRequest(&gGnssClientContext.client,
+                                       &gGnssClientContext.open, CHPP_GNSS_OPEN,
+                                       /*reopen=*/false);
   }
 
 #ifdef CHPP_GNSS_CLIENT_OPEN_ALWAYS_SUCCESS
@@ -636,10 +642,9 @@ static void chppGnssClientClose(void) {
 
   if (request == NULL) {
     CHPP_LOG_OOM();
-  } else if (chppSendTimestampedRequestAndWait(
-                 &gGnssClientContext.client,
-                 &gGnssClientContext.rRState[CHPP_GNSS_CLOSE], request,
-                 sizeof(*request))) {
+  } else if (chppSendTimestampedRequestAndWait(&gGnssClientContext.client,
+                                               &gGnssClientContext.close,
+                                               request, sizeof(*request))) {
     gGnssClientContext.client.openState = CHPP_OPEN_STATE_CLOSED;
     gGnssClientContext.capabilities = CHRE_GNSS_CAPABILITIES_NONE;
   }
@@ -669,10 +674,9 @@ static uint32_t chppGnssClientGetCapabilities(void) {
     if (request == NULL) {
       CHPP_LOG_OOM();
     } else {
-      if (chppSendTimestampedRequestAndWait(
-              &gGnssClientContext.client,
-              &gGnssClientContext.rRState[CHPP_GNSS_GET_CAPABILITIES], request,
-              sizeof(*request))) {
+      if (chppSendTimestampedRequestAndWait(&gGnssClientContext.client,
+                                            &gGnssClientContext.getCapabilities,
+                                            request, sizeof(*request))) {
         // Success. gGnssClientContext.capabilities is now populated
         capabilities = gGnssClientContext.capabilities;
       }
@@ -712,9 +716,8 @@ static bool chppGnssClientControlLocationSession(bool enable,
     request->params.minTimeToNextFixMs = minTimeToNextFixMs;
 
     result = chppSendTimestampedRequestOrFail(
-        &gGnssClientContext.client,
-        &gGnssClientContext.rRState[CHPP_GNSS_CONTROL_LOCATION_SESSION],
-        request, sizeof(*request), CHRE_GNSS_ASYNC_RESULT_TIMEOUT_NS);
+        &gGnssClientContext.client, &gGnssClientContext.controlLocationSession,
+        request, sizeof(*request));
   }
 
   return result;
@@ -759,8 +762,8 @@ static bool chppGnssClientControlMeasurementSession(bool enable,
 
     result = chppSendTimestampedRequestOrFail(
         &gGnssClientContext.client,
-        &gGnssClientContext.rRState[CHPP_GNSS_CONTROL_MEASUREMENT_SESSION],
-        request, sizeof(*request), CHRE_GNSS_ASYNC_RESULT_TIMEOUT_NS);
+        &gGnssClientContext.controlMeasurementSession, request,
+        sizeof(*request));
   }
 
   return result;
@@ -773,11 +776,8 @@ static bool chppGnssClientControlMeasurementSession(bool enable,
  */
 static void chppGnssClientReleaseMeasurementDataEvent(
     struct chreGnssDataEvent *event) {
-  if (event->measurement_count > 0) {
-    void *measurements = CHPP_CONST_CAST_POINTER(event->measurements);
-    CHPP_FREE_AND_NULLIFY(measurements);
-  }
-
+  void *measurements = CHPP_CONST_CAST_POINTER(event->measurements);
+  CHPP_FREE_AND_NULLIFY(measurements);
   CHPP_FREE_AND_NULLIFY(event);
 }
 
@@ -804,10 +804,8 @@ static bool chppGnssClientConfigurePassiveLocationListener(bool enable) {
     request->params.enable = enable;
 
     result = chppSendTimestampedRequestOrFail(
-        &gGnssClientContext.client,
-        &gGnssClientContext
-             .rRState[CHPP_GNSS_CONFIGURE_PASSIVE_LOCATION_LISTENER],
-        request, sizeof(*request), CHPP_CLIENT_REQUEST_TIMEOUT_DEFAULT);
+        &gGnssClientContext.client, &gGnssClientContext.passiveLocationListener,
+        request, sizeof(*request));
   }
 
   return result;
@@ -818,8 +816,9 @@ static bool chppGnssClientConfigurePassiveLocationListener(bool enable) {
  ***********************************************/
 
 void chppRegisterGnssClient(struct ChppAppState *appContext) {
+  gGnssClientContext.client.appContext = appContext;
   chppRegisterClient(appContext, (void *)&gGnssClientContext,
-                     &gGnssClientContext.client, &kGnssClientConfig);
+                     &kGnssClientConfig);
 }
 
 void chppDeregisterGnssClient(struct ChppAppState *appContext) {

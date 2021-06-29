@@ -146,8 +146,6 @@ enum ChppAppErrorCode {
   CHPP_APP_ERROR_NOT_READY = 11,
   //! Error outside of CHPP (e.g. PAL API)
   CHPP_APP_ERROR_BEYOND_CHPP = 12,
-  //! Response not matching a pending request
-  CHPP_APP_ERROR_UNEXPECTED_RESPONSE = 13,
   //! Unspecified failure
   CHPP_APP_ERROR_UNSPECIFIED = 255
 };
@@ -316,26 +314,8 @@ struct ChppClient {
   //! Pointer to the function that deinitializes the client.
   ChppClientDeinitFunction *deinitFunctionPtr;
 
-  //! Pointer to the client's array of request-response states. May be NULL if
-  //! rRStateCount is 0.
-  struct ChppRequestResponseState *rRStates;
-
-  //! Number of request-response states in the rRStates array. This is a
-  //! uint16_t to match the uint16_t command in struct ChppAppHeader.
-  uint16_t rRStateCount;
-
   //! Minimum valid length of datagrams for the service.
   size_t minLength;
-};
-
-/**
- * Request status for clients.
- */
-enum ChppRequestState {
-  CHPP_REQUEST_STATE_NONE = 0,              // No request sent ever
-  CHPP_REQUEST_STATE_REQUEST_SENT = 1,      // Sent but no response yet
-  CHPP_REQUEST_STATE_RESPONSE_RCV = 2,      // Sent and response received
-  CHPP_REQUEST_STATE_RESPONSE_TIMEOUT = 3,  // Timeout. Responded as need be
 };
 
 /**
@@ -345,15 +325,9 @@ enum ChppRequestState {
  * client or service (one per every every request/response functionality).
  */
 struct ChppRequestResponseState {
-  uint64_t requestTimeNs;  // Time of the last request
-  uint64_t
-      responseTimeNs;  // If requestState is CHPP_REQUEST_STATE_REQUEST_SENT,
-                       // indicates the timeout time for the request
-                       // If requestState is CHPP_REQUEST_STATE_RESPONSE_RCV,
-                       // indicates when the response was received
-
-  uint8_t requestState;  // From enum ChppRequestState
-  uint8_t transaction;   // Transaction ID for the last request/response
+  uint64_t requestTimeNs;   // Time of the last request
+  uint64_t responseTimeNs;  // Time of the last response
+  uint8_t transaction;      // Transaction ID for the last request/response
 };
 
 /**
@@ -388,8 +362,6 @@ struct ChppAppState {
   const struct ChppClient *registeredClients[CHPP_MAX_REGISTERED_CLIENTS];
 
   void *registeredClientContexts[CHPP_MAX_REGISTERED_CLIENTS];
-
-  uint64_t nextRequestTimeoutNs;
 
   uint8_t
       clientIndexOfServiceIndex[CHPP_MAX_DISCOVERED_SERVICES];  // Lookup table
@@ -490,15 +462,6 @@ void chppAppProcessReset(struct ChppAppState *context);
  */
 void chppUuidToStr(const uint8_t uuid[CHPP_SERVICE_UUID_LEN],
                    char strOut[CHPP_SERVICE_UUID_STRING_LEN]);
-
-/**
- * Maps a CHPP app layer error to a CHRE error.
- *
- * @param chppError CHPP app layer error (from enum ChppAppErrorCode).
- *
- * @return CHRE error (from enum chreError).
- */
-uint8_t chppAppErrorToChreError(uint8_t error);
 
 #ifdef __cplusplus
 }

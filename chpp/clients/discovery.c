@@ -275,14 +275,10 @@ bool chppWaitForDiscoveryComplete(struct ChppAppState *context,
     success = true;
 
     chppMutexLock(&context->discoveryMutex);
-    if (timeoutMs == 0) {
-      success = context->isDiscoveryComplete;
-    } else {
-      while (success && !context->isDiscoveryComplete) {
-        success = chppConditionVariableTimedWait(
-            &context->discoveryCv, &context->discoveryMutex,
-            timeoutMs * CHPP_NSEC_PER_MSEC);
-      }
+    while (success && !context->isDiscoveryComplete) {
+      success = chppConditionVariableTimedWait(&context->discoveryCv,
+                                               &context->discoveryMutex,
+                                               timeoutMs * CHPP_NSEC_PER_MSEC);
     }
     chppMutexUnlock(&context->discoveryMutex);
   }

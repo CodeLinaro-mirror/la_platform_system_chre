@@ -140,15 +140,13 @@ void SensorRequestManager::init() {
 
 bool SensorRequestManager::getSensorHandle(uint8_t sensorType,
                                            uint8_t sensorIndex,
-                                           uint16_t targetGroupId,
                                            uint32_t *sensorHandle) const {
   CHRE_ASSERT(sensorHandle);
 
   bool sensorHandleIsValid = false;
   for (uint32_t i = 0; i < mSensors.size(); i++) {
     if ((mSensors[i].getSensorType() == sensorType) &&
-        (mSensors[i].getSensorIndex() == sensorIndex) &&
-        (BITMASK_HAS_VALUE(mSensors[i].getTargetGroupMask(), targetGroupId))) {
+        (mSensors[i].getSensorIndex() == sensorIndex)) {
       sensorHandleIsValid = true;
       *sensorHandle = i;
       break;
@@ -196,15 +194,13 @@ bool SensorRequestManager::setSensorRequest(
           if (success) {
             cancelFlushRequests(sensorHandle, nanoapp->getInstanceId());
 
-            nanoapp->unregisterForBroadcastEvent(eventType,
-                                                 sensor.getTargetGroupMask());
+            nanoapp->unregisterForBroadcastEvent(eventType);
 
             uint16_t biasEventType;
             if (sensor.getBiasEventType(&biasEventType)) {
               // Per API requirements, turn off bias reporting when
               // unsubscribing from the sensor.
-              nanoapp->unregisterForBroadcastEvent(biasEventType,
-                                                   sensor.getTargetGroupMask());
+              nanoapp->unregisterForBroadcastEvent(biasEventType);
             }
           }
         } else {
@@ -227,12 +223,10 @@ bool SensorRequestManager::setSensorRequest(
 
         success = addRequest(sensor, request, &requestChanged);
         if (success) {
-          nanoapp->registerForBroadcastEvent(eventType,
-                                             sensor.getTargetGroupMask());
+          nanoapp->registerForBroadcastEvent(eventType);
 
           if (request.getBiasUpdatesRequested()) {
-            nanoapp->registerForBroadcastEvent(biasEventType,
-                                               sensor.getTargetGroupMask());
+            nanoapp->registerForBroadcastEvent(biasEventType);
           }
 
           // Deliver last valid event to new clients of on-change sensors
@@ -261,7 +255,7 @@ bool SensorRequestManager::setSensorRequest(
       }
 
       if (success) {
-        addSensorRequestLog(nanoapp->getInstanceId(), sensorHandle, request);
+        addSensorRequestLog(nanoapp->getInstanceId(), sensorType, request);
       }
     }
   }
@@ -299,8 +293,7 @@ bool SensorRequestManager::removeAllRequests(uint32_t sensorHandle) {
                              ->getEventLoop()
                              .findNanoappByInstanceId(request.getInstanceId());
       if (nanoapp != nullptr) {
-        nanoapp->unregisterForBroadcastEvent(eventType,
-                                             sensor.getTargetGroupMask());
+        nanoapp->unregisterForBroadcastEvent(eventType);
       }
     }
 
@@ -375,11 +368,9 @@ bool SensorRequestManager::configureBiasEvents(Nanoapp *nanoapp,
           updateRequest(sensor, requestIndex, previousRequest, &requestChanged);
       if (success) {
         if (enable) {
-          nanoapp->registerForBroadcastEvent(eventType,
-                                             sensor.getTargetGroupMask());
+          nanoapp->registerForBroadcastEvent(eventType);
         } else {
-          nanoapp->unregisterForBroadcastEvent(eventType,
-                                               sensor.getTargetGroupMask());
+          nanoapp->unregisterForBroadcastEvent(eventType);
         }
       }
     }
@@ -435,7 +426,7 @@ void SensorRequestManager::releaseSensorDataEvent(uint16_t eventType,
   mPlatformSensorManager.releaseSensorDataEvent(eventData);
   uint8_t sensorType = getSensorTypeForSampleEventType(eventType);
   uint32_t sensorHandle;
-  if (getDefaultSensorHandle(sensorType, &sensorHandle) &&
+  if (getSensorHandle(sensorType, &sensorHandle) &&
       mSensors[sensorHandle].isOneShot()) {
     removeAllRequests(sensorHandle);
   }
@@ -472,26 +463,22 @@ void SensorRequestManager::handleSensorDataEvent(uint32_t sensorHandle,
     LOG_INVALID_HANDLE(sensorHandle);
     mPlatformSensorManager.releaseSensorDataEvent(event);
   } else {
-    Sensor &sensor = mSensors[sensorHandle];
-    if (sensor.isOnChange()) {
+    if (mSensors[sensorHandle].isOnChange()) {
       updateLastEvent(event);
     }
 
     uint16_t eventType =
-        getSampleEventTypeForSensorType(sensor.getSensorType());
+        getSampleEventTypeForSensorType(mSensors[sensorHandle].getSensorType());
 
     // Only allow dropping continuous sensor events since losing one-shot or
     // on-change events could result in nanoapps stuck in a bad state.
-    if (sensor.isContinuous()) {
+    if (mSensors[sensorHandle].isContinuous()) {
       EventLoopManagerSingleton::get()
           ->getEventLoop()
-          .postLowPriorityEventOrFree(eventType, event, sensorDataEventFree,
-                                      kSystemInstanceId, kBroadcastInstanceId,
-                                      sensor.getTargetGroupMask());
+          .postLowPriorityEventOrFree(eventType, event, sensorDataEventFree);
     } else {
       EventLoopManagerSingleton::get()->getEventLoop().postEventOrDie(
-          eventType, event, sensorDataEventFree, kBroadcastInstanceId,
-          sensor.getTargetGroupMask());
+          eventType, event, sensorDataEventFree);
     }
   }
 }
@@ -546,8 +533,7 @@ void SensorRequestManager::handleBiasEvent(uint32_t sensorHandle,
       };
 
       EventLoopManagerSingleton::get()->getEventLoop().postEventOrDie(
-          eventType, biasData, freeCallback, kBroadcastInstanceId,
-          sensor->getTargetGroupMask());
+          eventType, biasData, freeCallback);
     }
   }
 }
@@ -571,12 +557,13 @@ void SensorRequestManager::logStateToBuffer(DebugDumpWrapper &debugDump) const {
   for (int8_t i = static_cast<int8_t>(mSensorRequestLogs.size()) - 1; i >= 0;
        i--) {
     const auto &log = mSensorRequestLogs[static_cast<size_t>(i)];
-    const Sensor &sensor = mSensors[log.sensorHandle];
-    debugDump.print("  ts=%" PRIu64 " nappId=%" PRIu32 " type=%s idx=%" PRIu8
-                    " mask=%" PRIx16 " mode=%s",
-                    log.timestamp.toRawNanoseconds(), log.instanceId,
-                    sensor.getSensorTypeName(), sensor.getSensorIndex(),
-                    sensor.getTargetGroupMask(), getSensorModeName(log.mode));
+    uint32_t sensorHandle;
+    if (getSensorHandle(log.sensorType, &sensorHandle)) {
+      debugDump.print("  ts=%" PRIu64 " nappId=%" PRIu32 " sensType=%s mode=%s",
+                      log.timestamp.toRawNanoseconds(), log.instanceId,
+                      mSensors[sensorHandle].getSensorTypeName(),
+                      getSensorModeName(log.mode));
+    }
 
     if (sensorModeIsContinuous(log.mode)) {
       debugDump.print(" int=%" PRIu64 " lat=%" PRIu64,
@@ -671,10 +658,10 @@ void SensorRequestManager::cancelFlushRequests(uint32_t sensorHandle,
 }
 
 void SensorRequestManager::addSensorRequestLog(
-    uint32_t nanoappInstanceId, uint32_t sensorHandle,
+    uint32_t nanoappInstanceId, uint8_t sensorType,
     const SensorRequest &sensorRequest) {
   mSensorRequestLogs.kick_push(SensorRequestLog(
-      SystemTime::getMonotonicTime(), nanoappInstanceId, sensorHandle,
+      SystemTime::getMonotonicTime(), nanoappInstanceId, sensorType,
       sensorRequest.getMode(), sensorRequest.getInterval(),
       sensorRequest.getLatency()));
 }
