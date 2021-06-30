@@ -40,6 +40,7 @@
 #include "chpp/services/loopback.h"
 #include "chpp/services/nonhandle.h"
 #include "chpp/services/timesync.h"
+#include "chre_api/chre/common.h"
 
 /************************************************
  *  Prototypes
@@ -320,10 +321,10 @@ ChppDispatchFunction *chppGetDispatchFunction(struct ChppAppState *context,
       break;
     }
     case CHPP_MESSAGE_TYPE_SERVICE_RESPONSE: {
-      struct ChppClientState *clientContext =
+      struct ChppClientState *clientState =
           (struct ChppClientState *)chppClientServiceContextOfHandle(
               context, handle, type);
-      if (clientContext->openState == CHPP_OPEN_STATE_CLOSED) {
+      if (clientState->openState == CHPP_OPEN_STATE_CLOSED) {
         CHPP_LOGE("Rx service response but client closed");
       } else {
         return chppClientOfHandle(context, handle)->responseDispatchFunctionPtr;
@@ -336,10 +337,10 @@ ChppDispatchFunction *chppGetDispatchFunction(struct ChppAppState *context,
       break;
     }
     case CHPP_MESSAGE_TYPE_SERVICE_NOTIFICATION: {
-      struct ChppClientState *clientContext =
+      struct ChppClientState *clientState =
           (struct ChppClientState *)chppClientServiceContextOfHandle(
               context, handle, type);
-      if (clientContext->openState == CHPP_OPEN_STATE_CLOSED) {
+      if (clientState->openState == CHPP_OPEN_STATE_CLOSED) {
         CHPP_LOGE("Rx service notification but client closed");
       } else {
         return chppClientOfHandle(context, handle)
@@ -528,7 +529,7 @@ static void chppProcessPredefinedHandleDatagram(struct ChppAppState *context,
 
 /**
  * Processes a received datagram that is determined to be for a negotiated CHPP
- * service. Responds with an error if unsuccessful.
+ * client or service. Responds with an error if unsuccessful.
  *
  * @param context Maintains status for each app layer instance.
  * @param buf Input data. Cannot be null.
@@ -577,8 +578,7 @@ static void chppProcessNegotiatedHandleDatagram(struct ChppAppState *context,
           if (response == NULL) {
             CHPP_LOG_OOM();
           } else {
-            response->error = CHPP_ATTR_AND_ERROR_TO_PACKET_CODE(
-                CHPP_TRANSPORT_ATTR_NONE, error);
+            response->error = (uint8_t)error;
             chppEnqueueTxDatagramOrFail(context->transportContext, response,
                                         sizeof(*response));
           }
@@ -587,15 +587,15 @@ static void chppProcessNegotiatedHandleDatagram(struct ChppAppState *context,
         // Datagram is a service response. Check for synchronous operation and
         // notify waiting client if needed.
 
-        struct ChppClientState *clientContext =
+        struct ChppClientState *clientState =
             (struct ChppClientState *)clientServiceContext;
-        chppMutexLock(&clientContext->responseMutex);
-        clientContext->responseReady = true;
+        chppMutexLock(&clientState->responseMutex);
+        clientState->responseReady = true;
         CHPP_LOGD(
             "Finished dispatching a service response. Notifying a potential "
             "synchronous client");
-        chppConditionVariableSignal(&clientContext->responseCondVar);
-        chppMutexUnlock(&clientContext->responseMutex);
+        chppConditionVariableSignal(&clientState->responseCondVar);
+        chppMutexUnlock(&clientState->responseMutex);
       }
     }
   }
@@ -626,6 +626,7 @@ void chppAppInitWithClientServiceSet(
 
   appContext->clientServiceSet = clientServiceSet;
   appContext->transportContext = transportContext;
+  appContext->nextRequestTimeoutNs = CHPP_TIME_MAX;
 
   chppPalSystemApiInit(appContext);
 
@@ -741,4 +742,23 @@ void chppUuidToStr(const uint8_t uuid[CHPP_SERVICE_UUID_LEN],
       uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7],
       uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14],
       uuid[15]);
+}
+
+uint8_t chppAppErrorToChreError(uint8_t chppError) {
+  switch (chppError) {
+    case CHPP_APP_ERROR_NONE:
+    case CHPP_APP_ERROR_INVALID_ARG:
+    case CHPP_APP_ERROR_BUSY:
+    case CHPP_APP_ERROR_OOM:
+    case CHPP_APP_ERROR_UNSUPPORTED:
+    case CHPP_APP_ERROR_TIMEOUT:
+    case CHPP_APP_ERROR_DISABLED:
+    case CHPP_APP_ERROR_RATELIMITED: {
+      // CHRE and CHPP error values are identical in these cases
+      return chppError;
+    }
+    default: {
+      return CHRE_ERROR;
+    }
+  }
 }
