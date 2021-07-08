@@ -31,6 +31,7 @@
 #include "chpp/common/standard_uuids.h"
 #include "chpp/common/wifi.h"
 #include "chpp/common/wifi_types.h"
+#include "chpp/common/wifi_utils.h"
 #include "chpp/log.h"
 #include "chpp/macros.h"
 #include "chpp/memory.h"
@@ -325,6 +326,8 @@ static void chppWifiClientNotifyReset(void *clientContext) {
   struct ChppWifiClientState *wifiClientContext =
       (struct ChppWifiClientState *)clientContext;
 
+  chppCheckWifiScanEventNotificationReset();
+
   if (wifiClientContext->client.openState != CHPP_OPEN_STATE_OPENED) {
     CHPP_LOGW("WiFi client reset but client wasn't open");
   } else {
@@ -444,10 +447,10 @@ static void chppWifiConfigureScanMonitorResult(
     CHPP_LOGE("Scan monitor failed at service err=%" PRIu8, rxHeader->error);
     if (rxHeader->error == CHPP_APP_ERROR_NONE) {
       CHPP_LOGE("Missing err");
-    } else {
-      // TODO (b/182309999): Remove else and always call
-      gCallbacks->scanMonitorStatusChangeCallback(false, CHRE_ERROR);
+      rxHeader->error = CHPP_APP_ERROR_INVALID_LENGTH;
     }
+    gCallbacks->scanMonitorStatusChangeCallback(
+        false, chppAppErrorToChreError(rxHeader->error));
 
   } else {
     struct ChppWifiConfigureScanMonitorAsyncResponseParameters *result =
@@ -493,17 +496,15 @@ static void chppWifiRequestScanResult(struct ChppWifiClientState *clientContext,
     CHPP_LOGE("Scan request failed at service err=%" PRIu8, rxHeader->error);
     if (rxHeader->error == CHPP_APP_ERROR_NONE) {
       CHPP_LOGE("Missing err");
-    } else {
-      // TODO (b/182309999): Remove else and always call
-      gCallbacks->scanResponseCallback(false, CHRE_ERROR);
+      rxHeader->error = CHPP_APP_ERROR_INVALID_LENGTH;
     }
+    gCallbacks->scanResponseCallback(false,
+                                     chppAppErrorToChreError(rxHeader->error));
 
   } else {
     struct ChppWifiRequestScanResponseParameters *result =
         &((struct ChppWifiRequestScanResponse *)buf)->params;
-
     CHPP_LOGI("Scan request success=%d (at service)", result->pending);
-
     gCallbacks->scanResponseCallback(result->pending, result->errorCode);
   }
 }
@@ -526,57 +527,11 @@ static void chppWifiRequestRangingResult(
 
   if (rxHeader->error != CHPP_APP_ERROR_NONE) {
     CHPP_LOGE("Ranging request failed at service err=%" PRIu8, rxHeader->error);
-    if (rxHeader->error == CHPP_APP_ERROR_NONE) {
-      CHPP_LOGE("Missing err");
-    } else {
-      // TODO (b/182309999): Remove else and always call
-      gCallbacks->rangingEventCallback(CHRE_ERROR, NULL);
-    }
+    gCallbacks->rangingEventCallback(chppAppErrorToChreError(rxHeader->error),
+                                     NULL);
 
   } else {
     CHPP_LOGD("Ranging request accepted at service");
-  }
-}
-
-/**
- * Helper function to validate incoming WiFi scan events.
- *
- * @param chre A non-null pointer to the event.
- */
-static void chppCheckWifiScanEventNotification(
-    const struct chreWifiScanEvent *chre) {
-  static uint8_t sResultTotal = 0;
-  static uint8_t sResultAcc = 0;
-  static uint8_t sExpectedIndex = 0;
-  if (chre->eventIndex != sExpectedIndex) {
-    CHPP_LOGE("Unexpected scan index %" PRIu8 " exp %" PRIu8, chre->eventIndex,
-              sExpectedIndex);
-  }
-  if (chre->eventIndex == 0) {
-    if (sResultAcc < sResultTotal) {
-      CHPP_LOGE("Too few prev scan results (%" PRIu8 " missing)",
-                sResultTotal - sResultAcc);
-    }
-    sExpectedIndex = 0;
-    sResultAcc = 0;
-    sResultTotal = chre->resultTotal;
-  }
-
-  if (sResultTotal != chre->resultTotal) {
-    CHPP_LOGE("Inconsistent result total %" PRIu8 " exp %" PRIu8,
-              chre->resultTotal, sResultTotal);
-  }
-
-  sResultAcc += chre->resultCount;
-
-  if (sResultAcc >= sResultTotal) {
-    if (sResultAcc > sResultTotal) {
-      CHPP_LOGE("Too many scan results (%" PRIu8 " extra)",
-                sResultAcc - sResultTotal);
-    }
-    sExpectedIndex = 0;
-  } else {
-    sExpectedIndex++;
   }
 }
 
@@ -613,8 +568,7 @@ static void chppWifiScanEventNotification(
     chre->referenceTime = correctedTime;
 #endif
 
-    // TODO(b/186925025): Remove when bug is resolved
-    chppCheckWifiScanEventNotification(chre);
+    CHPP_ASSERT(chppCheckWifiScanEventNotification(chre));
 
     gCallbacks->scanEventCallback(chre);
   }
@@ -807,10 +761,16 @@ static bool chppWifiClientRequestScan(const struct chreWifiScanParams *params) {
  * @param event Location event to be released.
  */
 static void chppWifiClientReleaseScanEvent(struct chreWifiScanEvent *event) {
-  void *scannedFreqList = CHPP_CONST_CAST_POINTER(event->scannedFreqList);
-  CHPP_FREE_AND_NULLIFY(scannedFreqList);
-  void *results = CHPP_CONST_CAST_POINTER(event->results);
-  CHPP_FREE_AND_NULLIFY(results);
+  if (event->scannedFreqListLen > 0) {
+    void *scannedFreqList = CHPP_CONST_CAST_POINTER(event->scannedFreqList);
+    CHPP_FREE_AND_NULLIFY(scannedFreqList);
+  }
+
+  if (event->resultCount > 0) {
+    void *results = CHPP_CONST_CAST_POINTER(event->results);
+    CHPP_FREE_AND_NULLIFY(results);
+  }
+
   CHPP_FREE_AND_NULLIFY(event);
 }
 
@@ -852,8 +812,11 @@ static bool chppWifiClientRequestRanging(
  */
 static void chppWifiClientReleaseRangingEvent(
     struct chreWifiRangingEvent *event) {
-  void *results = CHPP_CONST_CAST_POINTER(event->results);
-  CHPP_FREE_AND_NULLIFY(results);
+  if (event->resultCount > 0) {
+    void *results = CHPP_CONST_CAST_POINTER(event->results);
+    CHPP_FREE_AND_NULLIFY(results);
+  }
+
   CHPP_FREE_AND_NULLIFY(event);
 }
 

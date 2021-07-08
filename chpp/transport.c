@@ -29,6 +29,7 @@
 #include "chpp/log.h"
 #include "chpp/macros.h"
 #include "chpp/memory.h"
+#include "chpp/platform/platform_link.h"
 #include "chpp/time.h"
 
 /************************************************
@@ -54,9 +55,7 @@ static void chppProcessTransportLoopbackRequest(
 static void chppProcessTransportLoopbackResponse(
     struct ChppTransportState *context);
 #endif
-static void chppReset(struct ChppTransportState *context,
-                      enum ChppTransportPacketAttributes resetType,
-                      enum ChppTransportErrorCode error);
+static void chppSetResetComplete(struct ChppTransportState *context);
 static void chppProcessResetAck(struct ChppTransportState *context);
 static void chppProcessRxPayload(struct ChppTransportState *context);
 static void chppClearRxDatagram(struct ChppTransportState *context);
@@ -72,15 +71,21 @@ static struct ChppTransportHeader *chppAddHeader(
     struct ChppTransportState *context);
 static void chppAddPayload(struct ChppTransportState *context);
 static void chppAddFooter(struct PendingTxPacket *packet);
+size_t chppDequeueTxDatagram(struct ChppTransportState *context);
+static void chppClearTxDatagramQueue(struct ChppTransportState *context);
 static void chppTransportDoWork(struct ChppTransportState *context);
 static void chppAppendToPendingTxPacket(struct PendingTxPacket *packet,
                                         const uint8_t *buf, size_t len);
+static void chppAppendToPendingTxPacket(struct PendingTxPacket *packet,
+                                        const uint8_t *buf, size_t len);
+static const char *chppGetPacketAttrStr(uint8_t packetCode);
 static bool chppEnqueueTxDatagram(struct ChppTransportState *context,
                                   uint8_t packetCode, void *buf, size_t len);
-size_t chppDequeueTxDatagram(struct ChppTransportState *context);
-static void chppClearTxDatagramQueue(struct ChppTransportState *context);
 
 static void chppResetTransportContext(struct ChppTransportState *context);
+static void chppReset(struct ChppTransportState *context,
+                      enum ChppTransportPacketAttributes resetType,
+                      enum ChppTransportErrorCode error);
 
 /************************************************
  *  Private Functions
@@ -146,6 +151,7 @@ static size_t chppConsumePreamble(struct ChppTransportState *context,
   // Let's see why we exited the above loop
   if (context->rxStatus.locInState == CHPP_PREAMBLE_LEN_BYTES) {
     // Complete preamble observed, move on to next state
+    context->rxStatus.packetStartTimeNs = chppGetCurrentTimeNs();
     chppSetRxState(context, CHPP_STATE_HEADER);
   }
 
@@ -171,8 +177,8 @@ static size_t chppConsumeHeader(struct ChppTransportState *context,
       len, (sizeof(struct ChppTransportHeader) - context->rxStatus.locInState));
   memcpy(((uint8_t *)&context->rxHeader) + context->rxStatus.locInState, buf,
          bytesToCopy);
-
   context->rxStatus.locInState += bytesToCopy;
+
   if (context->rxStatus.locInState == sizeof(struct ChppTransportHeader)) {
     // Header fully copied. Move on
 
@@ -237,8 +243,8 @@ static size_t chppConsumePayload(struct ChppTransportState *context,
   memcpy(context->rxDatagram.payload + context->rxStatus.locInDatagram, buf,
          bytesToCopy);
   context->rxStatus.locInDatagram += bytesToCopy;
-
   context->rxStatus.locInState += bytesToCopy;
+
   if (context->rxStatus.locInState == context->rxHeader.length) {
     // Entire packet payload copied. Move on
     chppSetRxState(context, CHPP_STATE_FOOTER);
@@ -310,14 +316,6 @@ static size_t chppConsumeFooter(struct ChppTransportState *context,
       CHPP_LOGI("RX RESET-ACK packet. seq=%" PRIu8, context->rxHeader.seq);
       chppProcessResetAck(context);
 
-#ifdef CHPP_CLIENT_ENABLED_DISCOVERY
-      chppMutexUnlock(&context->mutex);
-      chppInitiateDiscovery(context->appContext);
-      chppMutexLock(&context->mutex);
-#else
-      chppEnqueueTxPacket(context, CHPP_TRANSPORT_ERROR_NONE);
-#endif
-
     } else if (context->resetState == CHPP_RESET_STATE_RESETTING) {
       CHPP_LOGE("RX discarded in reset. seq=%" PRIu8 " len=%" PRIu16,
                 context->rxHeader.seq, context->rxHeader.length);
@@ -330,8 +328,9 @@ static size_t chppConsumeFooter(struct ChppTransportState *context,
                 context->rxHeader.ackSeq, context->rxHeader.flags,
                 context->rxHeader.packetCode);
 
+      uint64_t now = chppGetCurrentTimeNs();
       context->rxStatus.lastGoodPacketTimeMs =
-          (uint32_t)chppGetCurrentTimeNs() / (uint32_t)CHPP_NSEC_PER_MSEC;
+          (uint32_t)(now / CHPP_NSEC_PER_MSEC);
       context->rxStatus.receivedPacketCode = context->rxHeader.packetCode;
       chppRegisterRxAck(context);
 
@@ -360,23 +359,49 @@ static size_t chppConsumeFooter(struct ChppTransportState *context,
  * @param context Maintains status for each transport layer instance.
  */
 static void chppRxAbortPacket(struct ChppTransportState *context) {
-  if (context->rxHeader.length > 0) {
+  size_t undoLen = 0;
+  size_t undoLoc = 0;
+
+  switch (context->rxStatus.state) {
+    case (CHPP_STATE_PREAMBLE):
+    case (CHPP_STATE_HEADER): {
+      break;
+    }
+
+    case (CHPP_STATE_PAYLOAD): {
+      undoLen = context->rxHeader.length;
+      undoLoc = context->rxStatus.locInState;
+      break;
+    }
+
+    case (CHPP_STATE_FOOTER): {
+      undoLen = context->rxHeader.length;
+      undoLoc = context->rxHeader.length;
+      break;
+    }
+
+    default: {
+      CHPP_DEBUG_ASSERT(false);
+    }
+  }
+
+  if (undoLen > 0) {
     // Packet has a payload we need to discard of
 
-    context->rxDatagram.length -= context->rxHeader.length;
-    context->rxStatus.locInDatagram -= context->rxHeader.length;
+    CHPP_ASSERT(context->rxDatagram.length >= undoLen);
+    CHPP_ASSERT(context->rxStatus.locInDatagram >= undoLoc);
+    context->rxDatagram.length -= undoLen;
+    context->rxStatus.locInDatagram -= undoLoc;
 
     if (context->rxDatagram.length == 0) {
       // Discarding this packet == discarding entire datagram
-
       CHPP_FREE_AND_NULLIFY(context->rxDatagram.payload);
 
     } else {
       // Discarding this packet == discarding part of datagram
-
       uint8_t *tempPayload =
           chppRealloc(context->rxDatagram.payload, context->rxDatagram.length,
-                      context->rxDatagram.length + context->rxHeader.length);
+                      context->rxDatagram.length + undoLen);
 
       if (tempPayload == NULL) {
         CHPP_LOG_OOM();
@@ -385,6 +410,8 @@ static void chppRxAbortPacket(struct ChppTransportState *context) {
       }
     }
   }
+
+  chppSetRxState(context, CHPP_STATE_PREAMBLE);
 }
 
 /**
@@ -501,6 +528,18 @@ static void chppProcessResetAck(struct ChppTransportState *context) {
 
   chppDatagramProcessDoneCb(context, context->rxDatagram.payload);
   chppClearRxDatagram(context);
+
+#ifdef CHPP_CLIENT_ENABLED_DISCOVERY
+  if (!context->appContext->isDiscoveryComplete) {
+    chppMutexUnlock(&context->mutex);
+    chppInitiateDiscovery(context->appContext);
+    chppMutexLock(&context->mutex);
+  } else {
+    chppEnqueueTxPacket(context, CHPP_TRANSPORT_ERROR_NONE);
+  }
+#else
+  chppEnqueueTxPacket(context, CHPP_TRANSPORT_ERROR_NONE);
+#endif
 }
 
 /**
@@ -606,20 +645,27 @@ static enum ChppTransportErrorCode chppRxHeaderCheck(
   enum ChppTransportErrorCode result = CHPP_TRANSPORT_ERROR_NONE;
 
   bool invalidSeqNo = (context->rxHeader.seq != context->rxStatus.expectedSeq);
+  bool invalidLen = (context->rxHeader.length > CHPP_TRANSPORT_RX_MTU_BYTES);
+
   bool hasPayload = (context->rxHeader.length > 0);
   bool regularPacket = (CHPP_TRANSPORT_GET_ATTR(context->rxHeader.packetCode) ==
                         CHPP_TRANSPORT_ATTR_NONE);
-  if (invalidSeqNo && hasPayload && regularPacket) {
+
+  if (hasPayload && regularPacket && invalidSeqNo) {
     // Note: For a future ACK window > 1, might make more sense to keep quiet
     // instead of flooding with out of order NACK errors
     result = CHPP_TRANSPORT_ERROR_ORDER;
 
-    CHPP_LOGE("Invalid header. seq=%" PRIu8 " expected=%" PRIu8 " len=%" PRIu16,
-              context->rxHeader.seq, context->rxStatus.expectedSeq,
-              context->rxHeader.length);
+  } else if (hasPayload && invalidLen) {
+    result = CHPP_TRANSPORT_ERROR_HEADER;
   }
 
-  // TODO: More checks
+  if (result != CHPP_TRANSPORT_ERROR_NONE) {
+    CHPP_LOGE("Bad header. seq=%" PRIu8 " expect=%" PRIu8 " len=%" PRIu16
+              " err=%" PRIu8,
+              context->rxHeader.seq, context->rxStatus.expectedSeq,
+              context->rxHeader.length, result);
+  }
 
   return result;
 }
@@ -651,11 +697,11 @@ static void chppRegisterRxAck(struct ChppTransportState *context) {
               .length);
 
       context->rxStatus.receivedAckSeq = rxAckSeq;
-      if (context->txStatus.retxCount > 1) {
-        CHPP_LOGW("Packet retx'd %" PRIuSIZE " times (seq %" PRIu8 ")",
-                  context->txStatus.retxCount, context->rxHeader.seq);
+      if (context->txStatus.txAttempts > 1) {
+        CHPP_LOGW("Seq %" PRIu8 "ACK rcv'd after %" PRIuSIZE "retx",
+                  context->rxHeader.seq, context->txStatus.txAttempts - 1);
       }
-      context->txStatus.retxCount = 0;
+      context->txStatus.txAttempts = 0;
 
       // Process and if necessary pop from Tx datagram queue
       context->txStatus.ackedLocInDatagram += CHPP_TRANSPORT_TX_MTU_BYTES;
@@ -896,9 +942,8 @@ static void chppTransportDoWork(struct ChppTransportState *context) {
 
       txHeader->seq = context->rxStatus.receivedAckSeq;
       context->txStatus.sentSeq = txHeader->seq;
-      context->txStatus.retxCount++;
 
-      if (context->txStatus.retxCount > CHPP_TRANSPORT_MAX_RETX &&
+      if (context->txStatus.txAttempts > CHPP_TRANSPORT_MAX_RETX &&
           context->resetState != CHPP_RESET_STATE_RESETTING) {
         CHPP_LOGE("Resetting after %d retries", CHPP_TRANSPORT_MAX_RETX);
         havePacketForLinkLayer = false;
@@ -910,6 +955,7 @@ static void chppTransportDoWork(struct ChppTransportState *context) {
 
       } else {
         chppAddPayload(context);
+        context->txStatus.txAttempts++;
       }
 
     } else {
@@ -1070,7 +1116,9 @@ static void chppResetTransportContext(struct ChppTransportState *context) {
 
 /**
  * Re-initializes the CHPP transport and app layer states, e.g. when receiving a
- * reset packet.
+ * reset packet, and sends out a reset or reset-ack packet over the link in
+ * order to reset the remote side or inform the counterpart of a reset,
+ * respectively.
  *
  * If the link layer is busy, this function will reset the link as well.
  * This function retains and restores the platform-specific values of
@@ -1186,10 +1234,19 @@ bool chppRxDataCb(struct ChppTransportState *context, const uint8_t *buf,
   CHPP_NOT_NULL(buf);
   CHPP_NOT_NULL(context);
 
+  chppMutexLock(&context->mutex);
+  if (context->rxStatus.state != CHPP_STATE_PREAMBLE &&
+      chppGetCurrentTimeNs() >
+          context->rxStatus.packetStartTimeNs + CHPP_TRANSPORT_RX_TIMEOUT_NS) {
+    CHPP_LOGE("Packet RX timeout");
+    chppRxAbortPacket(context);
+  }
+  chppMutexUnlock(&context->mutex);
+
   CHPP_LOGD("RX %" PRIuSIZE " bytes: state=%" PRIu8, len,
             context->rxStatus.state);
-  context->rxStatus.lastDataTimeMs =
-      (uint32_t)chppGetCurrentTimeNs() / (uint32_t)CHPP_NSEC_PER_MSEC;
+  uint64_t now = chppGetCurrentTimeNs();
+  context->rxStatus.lastDataTimeMs = (uint32_t)(now / CHPP_NSEC_PER_MSEC);
   context->rxStatus.numTotalDataBytes += len;
 
   size_t consumed = 0;
@@ -1231,25 +1288,16 @@ bool chppRxDataCb(struct ChppTransportState *context, const uint8_t *buf,
           context->rxStatus.locInState == 0);
 }
 
-void chppTxTimeoutTimerCb(struct ChppTransportState *context) {
+void chppRxPacketCompleteCb(struct ChppTransportState *context) {
   chppMutexLock(&context->mutex);
-
-  // Implicit NACK. Enqueue Tx packet which will be a retransmission
-  chppEnqueueTxPacket(context, CHPP_TRANSPORT_ERROR_TIMEOUT);
-
-  chppMutexUnlock(&context->mutex);
-}
-
-void chppRxTimeoutTimerCb(struct ChppTransportState *context) {
-  CHPP_LOGE("Rx timeout: state=%" PRIu8 " packet=%" PRIu8 " len=%" PRIu16,
-            context->rxStatus.state, context->rxHeader.seq,
-            context->rxHeader.length);
-
-  chppMutexLock(&context->mutex);
-
-  chppRxAbortPacket(context);
-  chppSetRxState(context, CHPP_STATE_PREAMBLE);
-
+  if (context->rxStatus.state != CHPP_STATE_PREAMBLE) {
+    CHPP_LOGE("Rx pkt ended early: state=%" PRIu8 " packet=%" PRIu8
+              " len=%" PRIu16,
+              context->rxStatus.state, context->rxHeader.seq,
+              context->rxHeader.length);
+    chppRxAbortPacket(context);
+    chppEnqueueTxPacket(context, CHPP_TRANSPORT_ERROR_HEADER);  // NACK
+  }
   chppMutexUnlock(&context->mutex);
 }
 
@@ -1362,7 +1410,7 @@ bool chppWorkThreadHandleSignal(struct ChppTransportState *context,
     if ((context->resetState == CHPP_RESET_STATE_RESETTING) &&
         (chppGetCurrentTimeNs() - context->resetTimeNs >=
          CHPP_TRANSPORT_RESET_TIMEOUT_NS)) {
-      if (context->resetCount < CHPP_TRANSPORT_MAX_RESET) {
+      if (context->resetCount + 1 < CHPP_TRANSPORT_MAX_RESET) {
         CHPP_LOGE("RESET-ACK timeout; retrying");
         context->resetCount++;
         chppReset(context, CHPP_TRANSPORT_ATTR_RESET,
@@ -1499,7 +1547,7 @@ void chppTransportSendReset(struct ChppTransportState *context,
   // Make sure CHPP is in an initialized state
   CHPP_ASSERT_LOG((context->txDatagramQueue.pending == 0 &&
                    context->txDatagramQueue.front == 0),
-                  "Send reset but not initialized");
+                  "Not init to send reset");
 
   struct ChppTransportConfiguration *config =
       chppMalloc(sizeof(struct ChppTransportConfiguration));
@@ -1519,7 +1567,6 @@ void chppTransportSendReset(struct ChppTransportState *context,
   // Advertised transport layer (ACK) timeout
   config->timeoutInMs = CHPP_PLATFORM_TRANSPORT_TIMEOUT_MS;
 
-  // Send out the reset datagram
   if (resetType == CHPP_TRANSPORT_ATTR_RESET_ACK) {
     CHPP_LOGD("Sending RESET-ACK");
   } else {

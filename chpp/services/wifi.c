@@ -23,6 +23,7 @@
 #include "chpp/common/standard_uuids.h"
 #include "chpp/common/wifi.h"
 #include "chpp/common/wifi_types.h"
+#include "chpp/common/wifi_utils.h"
 #include "chpp/log.h"
 #include "chpp/macros.h"
 #include "chpp/services.h"
@@ -351,9 +352,9 @@ static enum ChppAppErrorCode chppWifiServiceGetCapabilities(
  * Configures whether scanEventCallback receives unsolicited scan results, i.e.
  * the results of scans not performed at the request of CHRE.
  *
- * This function returns an error code synchronously. A subsequent call to
- * chppWifiServiceScanMonitorStatusChangeCallback() will be used to communicate
- * the result of the operation.
+ * This function returns an error code synchronously.
+ * A subsequent call to chppWifiServiceScanMonitorStatusChangeCallback() will be
+ * used to communicate the result of this request (as a service response).
  *
  * @param serviceContext Maintains status for each service instance.
  * @param requestHeader App layer header of the request.
@@ -384,9 +385,11 @@ static enum ChppAppErrorCode chppWifiServiceConfigureScanMonitorAsync(
  * Request that the WiFi chipset perform a scan, or deliver results from its
  * cache if the parameters allow for it.
  *
- * This function returns an error code synchronously. A subsequent call to
- * chppWifiServiceScanEventCallback() will be used to communicate the scan
- * results.
+ * This function returns an error code synchronously.
+ * A subsequent call to chppWifiServiceScanResponseCallback() will be used to
+ * communicate the result of this request (as a service response).
+ * A subsequent call to chppWifiServiceScanEventCallback() will be used to
+ * communicate the scan results (as a service notification).
  *
  * @param serviceContext Maintains status for each service instance.
  * @param requestHeader App layer header of the request.
@@ -411,8 +414,20 @@ static enum ChppAppErrorCode chppWifiServiceRequestScanAsync(
         len);
     error = CHPP_APP_ERROR_INVALID_ARG;
 
-  } else if (!wifiServiceContext->api->requestScan(chre)) {
-    error = CHPP_APP_ERROR_UNSPECIFIED;
+  } else {
+    if (!wifiServiceContext->api->requestScan(chre)) {
+      error = CHPP_APP_ERROR_UNSPECIFIED;
+    }
+
+    if (chre->frequencyListLen > 0) {
+      void *frequencyList = CHPP_CONST_CAST_POINTER(chre->frequencyList);
+      CHPP_FREE_AND_NULLIFY(frequencyList);
+    }
+    if (chre->ssidListLen > 0) {
+      void *ssidList = CHPP_CONST_CAST_POINTER(chre->ssidList);
+      CHPP_FREE_AND_NULLIFY(ssidList);
+    }
+    CHPP_FREE_AND_NULLIFY(chre);
   }
 
   return error;
@@ -422,9 +437,9 @@ static enum ChppAppErrorCode chppWifiServiceRequestScanAsync(
  * Request that the WiFi chipset perform RTT ranging against a set of access
  * points specified in params.
  *
- * This function returns an error code synchronously. A subsequent call to
- * chppWifiServiceRangingEventCallback() will be used to communicate the
- * result of the operation
+ * This function returns an error code synchronously.
+ * A subsequent call to chppWifiServiceRangingEventCallback() will be used to
+ * communicate the ranging results (as a service notification).
  *
  * @param serviceContext Maintains status for each service instance.
  * @param requestHeader App layer header of the request.
@@ -449,8 +464,30 @@ static enum ChppAppErrorCode chppWifiServiceRequestRangingAsync(
         len);
     error = CHPP_APP_ERROR_INVALID_ARG;
 
-  } else if (!wifiServiceContext->api->requestRanging(chre)) {
-    error = CHPP_APP_ERROR_UNSPECIFIED;
+  } else {
+    if (!wifiServiceContext->api->requestRanging(chre)) {
+      error = CHPP_APP_ERROR_UNSPECIFIED;
+
+    } else {
+      struct ChppAppHeader *response =
+          chppAllocServiceResponseFixed(requestHeader, struct ChppAppHeader);
+      size_t responseLen = sizeof(*response);
+
+      if (response == NULL) {
+        CHPP_LOG_OOM();
+        error = CHPP_APP_ERROR_OOM;
+      } else {
+        chppSendTimestampedResponseOrFail(
+            &wifiServiceContext->service,
+            &wifiServiceContext->requestRangingAsync, response, responseLen);
+      }
+    }
+
+    if (chre->targetListLen > 0) {
+      void *targetList = CHPP_CONST_CAST_POINTER(chre->targetList);
+      CHPP_FREE_AND_NULLIFY(targetList);
+    }
+    CHPP_FREE_AND_NULLIFY(chre);
   }
 
   return error;
@@ -525,7 +562,7 @@ static void chppWifiServiceScanResponseCallback(bool pending,
 }
 
 /**
- * PAL callback with WiFi scan result.
+ * PAL callback with WiFi scan results.
  *
  * @param event Scan result data.
  */
@@ -533,6 +570,9 @@ static void chppWifiServiceScanEventCallback(struct chreWifiScanEvent *event) {
   // Craft response per parser script
   struct ChppWifiScanEventWithHeader *notification;
   size_t notificationLen;
+
+  CHPP_ASSERT(chppCheckWifiScanEventNotification(event));
+
   if (!chppWifiScanEventFromChre(event, &notification, &notificationLen)) {
     CHPP_LOGE(
         "chppWifiScanEventFromChre failed (OOM?). Transaction ID = "
@@ -600,6 +640,8 @@ static void chppWifiServiceRangingEventCallback(
 
 void chppRegisterWifiService(struct ChppAppState *appContext) {
   gWifiServiceContext.api = chrePalWifiGetApi(CHRE_PAL_WIFI_API_V1_2);
+
+  chppCheckWifiScanEventNotificationReset();
 
   if (gWifiServiceContext.api == NULL) {
     CHPP_LOGE(
