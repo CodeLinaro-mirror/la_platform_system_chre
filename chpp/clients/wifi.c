@@ -66,6 +66,28 @@ static void chppWifiClientNotifyMatch(void *clientContext);
  ***********************************************/
 
 /**
+ * Structure to maintain state for the WiFi client and its Request/Response
+ * (RR) functionality.
+ */
+struct ChppWifiClientState {
+  struct ChppClientState client;     // WiFi client state
+  const struct chrePalWifiApi *api;  // WiFi PAL API
+
+  struct ChppRequestResponseState rRState[CHPP_WIFI_CLIENT_REQUEST_MAX + 1];
+
+  uint32_t capabilities;            // Cached GetCapabilities result
+  bool scanMonitorEnabled;          // Scan monitoring is enabled
+  bool scanMonitorSilenceCallback;  // Silence callback during recovery from a
+                                    // service reset
+};
+
+// Note: This global definition of gWifiClientContext supports only one
+// instance of the CHPP WiFi client at a time.
+struct ChppWifiClientState gWifiClientContext;
+static const struct chrePalSystemApi *gSystemApi;
+static const struct chrePalWifiCallbacks *gCallbacks;
+
+/**
  * Configuration parameters for this client
  */
 static const struct ChppClient kWifiClientConfig = {
@@ -94,38 +116,12 @@ static const struct ChppClient kWifiClientConfig = {
     // Service notification dispatch function pointer
     .deinitFunctionPtr = &chppWifiClientDeinit,
 
+    // Number of request-response states in the rRStates array.
+    .rRStateCount = ARRAY_SIZE(gWifiClientContext.rRState),
+
     // Min length is the entire header
     .minLength = sizeof(struct ChppAppHeader),
 };
-
-/**
- * Structure to maintain state for the WiFi client and its Request/Response
- * (RR) functionality.
- */
-struct ChppWifiClientState {
-  struct ChppClientState client;     // WiFi client state
-  const struct chrePalWifiApi *api;  // WiFi PAL API
-
-  struct ChppRequestResponseState open;             // Service init state
-  struct ChppRequestResponseState close;            // Service deinit state
-  struct ChppRequestResponseState getCapabilities;  // Get Capabilities state
-  struct ChppRequestResponseState
-      configureScanMonitor;                     // Configure Scan Monitor state
-  struct ChppRequestResponseState requestScan;  // Request Scan state
-  struct ChppRequestResponseState requestRanging;  // Request Ranging state
-
-  uint32_t capabilities;  // Cached GetCapabilities result
-
-  bool scanMonitorEnabled;          // Scan monitoring is enabled
-  bool scanMonitorSilenceCallback;  // Silence callback during recovery from a
-                                    // service reset
-};
-
-// Note: This global definition of gWifiClientContext supports only one
-// instance of the CHPP WiFi client at a time.
-struct ChppWifiClientState gWifiClientContext;
-static const struct chrePalSystemApi *gSystemApi;
-static const struct chrePalWifiCallbacks *gCallbacks;
 
 /************************************************
  *  Prototypes
@@ -186,57 +182,51 @@ static enum ChppAppErrorCode chppDispatchWifiResponse(void *clientContext,
       (struct ChppWifiClientState *)clientContext;
   enum ChppAppErrorCode error = CHPP_APP_ERROR_NONE;
 
-  switch (rxHeader->command) {
-    case CHPP_WIFI_OPEN: {
-      if (chppClientTimestampResponse(&wifiClientContext->open, rxHeader)) {
+  if (rxHeader->command > CHPP_WIFI_CLIENT_REQUEST_MAX) {
+    error = CHPP_APP_ERROR_INVALID_COMMAND;
+
+  } else if (!chppClientTimestampResponse(
+                 &wifiClientContext->client,
+                 &wifiClientContext->rRState[rxHeader->command], rxHeader)) {
+    error = CHPP_APP_ERROR_UNEXPECTED_RESPONSE;
+
+  } else {
+    switch (rxHeader->command) {
+      case CHPP_WIFI_OPEN: {
         chppClientProcessOpenResponse(&wifiClientContext->client, buf, len);
         chppWiFiRecoverScanMonitor(wifiClientContext);
+        break;
       }
-      break;
-    }
 
-    case CHPP_WIFI_CLOSE: {
-      if (chppClientTimestampResponse(&wifiClientContext->close, rxHeader)) {
+      case CHPP_WIFI_CLOSE: {
         chppWifiCloseResult(wifiClientContext, buf, len);
+        break;
       }
-      break;
-    }
 
-    case CHPP_WIFI_GET_CAPABILITIES: {
-      if (chppClientTimestampResponse(&wifiClientContext->getCapabilities,
-                                      rxHeader)) {
+      case CHPP_WIFI_GET_CAPABILITIES: {
         chppWifiGetCapabilitiesResult(wifiClientContext, buf, len);
+        break;
       }
-      break;
-    }
 
-    case CHPP_WIFI_CONFIGURE_SCAN_MONITOR_ASYNC: {
-      if (chppClientTimestampResponse(&wifiClientContext->configureScanMonitor,
-                                      rxHeader)) {
+      case CHPP_WIFI_CONFIGURE_SCAN_MONITOR_ASYNC: {
         chppWifiConfigureScanMonitorResult(wifiClientContext, buf, len);
+        break;
       }
-      break;
-    }
 
-    case CHPP_WIFI_REQUEST_SCAN_ASYNC: {
-      if (chppClientTimestampResponse(&wifiClientContext->requestScan,
-                                      rxHeader)) {
+      case CHPP_WIFI_REQUEST_SCAN_ASYNC: {
         chppWifiRequestScanResult(wifiClientContext, buf, len);
+        break;
       }
-      break;
-    }
 
-    case CHPP_WIFI_REQUEST_RANGING_ASYNC: {
-      if (chppClientTimestampResponse(&wifiClientContext->requestRanging,
-                                      rxHeader)) {
+      case CHPP_WIFI_REQUEST_RANGING_ASYNC: {
         chppWifiRequestRangingResult(wifiClientContext, buf, len);
+        break;
       }
-      break;
-    }
 
-    default: {
-      error = CHPP_APP_ERROR_INVALID_COMMAND;
-      break;
+      default: {
+        error = CHPP_APP_ERROR_INVALID_COMMAND;
+        break;
+      }
     }
   }
 
@@ -326,15 +316,20 @@ static void chppWifiClientNotifyReset(void *clientContext) {
   struct ChppWifiClientState *wifiClientContext =
       (struct ChppWifiClientState *)clientContext;
 
+  chppClientCloseOpenRequests(&wifiClientContext->client, &kWifiClientConfig,
+                              false /* clearOnly */);
   chppCheckWifiScanEventNotificationReset();
 
-  if (wifiClientContext->client.openState != CHPP_OPEN_STATE_OPENED) {
-    CHPP_LOGW("WiFi client reset but client wasn't open");
+  if (wifiClientContext->client.openState != CHPP_OPEN_STATE_OPENED &&
+      !wifiClientContext->client.pseudoOpen) {
+    CHPP_LOGW("WiFi client reset but wasn't open");
   } else {
-    CHPP_LOGI("WiFi client reopening");
-    chppClientSendOpenRequest(&gWifiClientContext.client,
-                              &gWifiClientContext.open, CHPP_WIFI_OPEN,
-                              /*reopen=*/true);
+    CHPP_LOGI("WiFi client reopening from state=%" PRIu8,
+              wifiClientContext->client.openState);
+    chppClientSendOpenRequest(&wifiClientContext->client,
+                              &wifiClientContext->rRState[CHPP_WIFI_OPEN],
+                              CHPP_WIFI_OPEN,
+                              /*blocking=*/false);
   }
 }
 
@@ -347,11 +342,12 @@ static void chppWifiClientNotifyMatch(void *clientContext) {
   struct ChppWifiClientState *wifiClientContext =
       (struct ChppWifiClientState *)clientContext;
 
-  if (wifiClientContext->client.openState == CHPP_OPEN_STATE_PSEUDO_OPEN) {
-    CHPP_LOGD("Previously pseudo-open WiFi client reopening");
-    chppClientSendOpenRequest(&gWifiClientContext.client,
-                              &gWifiClientContext.open, CHPP_WIFI_OPEN,
-                              /*reopen=*/true);
+  if (wifiClientContext->client.pseudoOpen) {
+    CHPP_LOGD("Pseudo-open WiFi client opening");
+    chppClientSendOpenRequest(&wifiClientContext->client,
+                              &wifiClientContext->rRState[CHPP_WIFI_OPEN],
+                              CHPP_WIFI_OPEN,
+                              /*blocking=*/false);
   }
 }
 
@@ -405,10 +401,7 @@ static void chppWifiGetCapabilitiesResult(
     struct ChppWifiClientState *clientContext, uint8_t *buf, size_t len) {
   if (len < sizeof(struct ChppWifiGetCapabilitiesResponse)) {
     struct ChppAppHeader *rxHeader = (struct ChppAppHeader *)buf;
-    CHPP_LOGE("GetCapabilities failed at service err=%" PRIu8, rxHeader->error);
-    if (rxHeader->error == CHPP_APP_ERROR_NONE) {
-      CHPP_LOGE("Missing err");
-    }
+    CHPP_LOGE("GetCapabilities resp. too short. err=%" PRIu8, rxHeader->error);
 
   } else {
     struct ChppWifiGetCapabilitiesParameters *result =
@@ -444,9 +437,9 @@ static void chppWifiConfigureScanMonitorResult(
     // Short response length indicates an error
 
     struct ChppAppHeader *rxHeader = (struct ChppAppHeader *)buf;
-    CHPP_LOGE("Scan monitor failed at service err=%" PRIu8, rxHeader->error);
+    CHPP_LOGE("ScanMonitor resp. too short. err=%" PRIu8, rxHeader->error);
+
     if (rxHeader->error == CHPP_APP_ERROR_NONE) {
-      CHPP_LOGE("Missing err");
       rxHeader->error = CHPP_APP_ERROR_INVALID_LENGTH;
     }
     gCallbacks->scanMonitorStatusChangeCallback(
@@ -493,9 +486,9 @@ static void chppWifiRequestScanResult(struct ChppWifiClientState *clientContext,
     // Short response length indicates an error
 
     struct ChppAppHeader *rxHeader = (struct ChppAppHeader *)buf;
-    CHPP_LOGE("Scan request failed at service err=%" PRIu8, rxHeader->error);
+    CHPP_LOGE("ScanRequest resp. too short. err=%" PRIu8, rxHeader->error);
+
     if (rxHeader->error == CHPP_APP_ERROR_NONE) {
-      CHPP_LOGE("Missing err");
       rxHeader->error = CHPP_APP_ERROR_INVALID_LENGTH;
     }
     gCallbacks->scanResponseCallback(false,
@@ -526,7 +519,7 @@ static void chppWifiRequestRangingResult(
   struct ChppAppHeader *rxHeader = (struct ChppAppHeader *)buf;
 
   if (rxHeader->error != CHPP_APP_ERROR_NONE) {
-    CHPP_LOGE("Ranging request failed at service err=%" PRIu8, rxHeader->error);
+    CHPP_LOGE("RangingRequest failed at service err=%" PRIu8, rxHeader->error);
     gCallbacks->rangingEventCallback(chppAppErrorToChreError(rxHeader->error),
                                      NULL);
 
@@ -593,6 +586,24 @@ static void chppWifiRangingEventNotification(
   buf += sizeof(struct ChppAppHeader);
   len -= sizeof(struct ChppAppHeader);
 
+  // Timestamp correction prior to conversion to avoid const casting issues.
+#ifdef CHPP_CLIENT_ENABLED_TIMESYNC
+  struct ChppWifiRangingEvent *event = (struct ChppWifiRangingEvent *)buf;
+
+  for (size_t i = 0; i < event->resultCount; i++) {
+    struct ChppWifiRangingResult *results =
+        (struct ChppWifiRangingResult *)&buf[event->results.offset];
+
+    uint64_t correctedTime =
+        results[i].timestamp -
+        (uint64_t)chppTimesyncGetOffset(gWifiClientContext.client.appContext,
+                                        CHPP_WIFI_MAX_TIMESYNC_AGE_NS);
+    CHPP_LOGD("WiFi ranging result time corrected from %" PRIu64 "to %" PRIu64,
+              results[i].timestamp, correctedTime);
+    results[i].timestamp = correctedTime;
+  }
+#endif
+
   struct chreWifiRangingEvent *chre =
       chppWifiRangingEventToChre((struct ChppWifiRangingEvent *)buf, len);
 
@@ -627,9 +638,10 @@ static bool chppWifiClientOpen(const struct chrePalSystemApi *systemApi,
 
   if (chppWaitForDiscoveryComplete(gWifiClientContext.client.appContext,
                                    CHPP_WIFI_DISCOVERY_TIMEOUT_MS)) {
-    result = chppClientSendOpenRequest(&gWifiClientContext.client,
-                                       &gWifiClientContext.open, CHPP_WIFI_OPEN,
-                                       /*reopen=*/false);
+    result = chppClientSendOpenRequest(
+        &gWifiClientContext.client, &gWifiClientContext.rRState[CHPP_WIFI_OPEN],
+        CHPP_WIFI_OPEN,
+        /*blocking=*/true);
   }
 
 #ifdef CHPP_WIFI_CLIENT_OPEN_ALWAYS_SUCCESS
@@ -650,11 +662,14 @@ static void chppWifiClientClose(void) {
 
   if (request == NULL) {
     CHPP_LOG_OOM();
-  } else if (chppSendTimestampedRequestAndWait(&gWifiClientContext.client,
-                                               &gWifiClientContext.close,
-                                               request, sizeof(*request))) {
+  } else if (chppSendTimestampedRequestAndWait(
+                 &gWifiClientContext.client,
+                 &gWifiClientContext.rRState[CHPP_WIFI_CLOSE], request,
+                 sizeof(*request))) {
     gWifiClientContext.client.openState = CHPP_OPEN_STATE_CLOSED;
     gWifiClientContext.capabilities = CHRE_WIFI_CAPABILITIES_NONE;
+    chppClientCloseOpenRequests(&gWifiClientContext.client, &kWifiClientConfig,
+                                true /* clearOnly */);
   }
 }
 
@@ -682,9 +697,10 @@ static uint32_t chppWifiClientGetCapabilities(void) {
     if (request == NULL) {
       CHPP_LOG_OOM();
     } else {
-      if (chppSendTimestampedRequestAndWait(&gWifiClientContext.client,
-                                            &gWifiClientContext.getCapabilities,
-                                            request, sizeof(*request))) {
+      if (chppSendTimestampedRequestAndWait(
+              &gWifiClientContext.client,
+              &gWifiClientContext.rRState[CHPP_WIFI_GET_CAPABILITIES], request,
+              sizeof(*request))) {
         // Success. gWifiClientContext.capabilities is now populated
         capabilities = gWifiClientContext.capabilities;
       }
@@ -714,11 +730,13 @@ static bool chppWifiClientConfigureScanMonitor(bool enable) {
   } else {
     request->header.command = CHPP_WIFI_CONFIGURE_SCAN_MONITOR_ASYNC;
     request->params.enable = enable;
-    request->params.cookie = &gWifiClientContext.configureScanMonitor;
+    request->params.cookie =
+        &gWifiClientContext.rRState[CHPP_WIFI_CONFIGURE_SCAN_MONITOR_ASYNC];
 
     result = chppSendTimestampedRequestOrFail(
-        &gWifiClientContext.client, &gWifiClientContext.configureScanMonitor,
-        request, sizeof(*request));
+        &gWifiClientContext.client,
+        &gWifiClientContext.rRState[CHPP_WIFI_CONFIGURE_SCAN_MONITOR_ASYNC],
+        request, sizeof(*request), CHPP_CLIENT_REQUEST_TIMEOUT_DEFAULT);
   }
 
   return result;
@@ -747,9 +765,10 @@ static bool chppWifiClientRequestScan(const struct chreWifiScanParams *params) {
     request->header.error = CHPP_APP_ERROR_NONE;
     request->header.command = CHPP_WIFI_REQUEST_SCAN_ASYNC;
 
-    result = chppSendTimestampedRequestOrFail(&gWifiClientContext.client,
-                                              &gWifiClientContext.requestScan,
-                                              request, requestLen);
+    result = chppSendTimestampedRequestOrFail(
+        &gWifiClientContext.client,
+        &gWifiClientContext.rRState[CHPP_WIFI_REQUEST_SCAN_ASYNC], request,
+        requestLen, CHRE_WIFI_SCAN_RESULT_TIMEOUT_NS);
   }
 
   return result;
@@ -798,8 +817,9 @@ static bool chppWifiClientRequestRanging(
     request->header.command = CHPP_WIFI_REQUEST_RANGING_ASYNC;
 
     result = chppSendTimestampedRequestOrFail(
-        &gWifiClientContext.client, &gWifiClientContext.requestRanging, request,
-        requestLen);
+        &gWifiClientContext.client,
+        &gWifiClientContext.rRState[CHPP_WIFI_REQUEST_RANGING_ASYNC], request,
+        requestLen, CHRE_WIFI_RANGING_RESULT_TIMEOUT_NS);
   }
 
   return result;
@@ -825,8 +845,8 @@ static void chppWifiClientReleaseRangingEvent(
  ***********************************************/
 
 void chppRegisterWifiClient(struct ChppAppState *appContext) {
-  gWifiClientContext.client.appContext = appContext;
   chppRegisterClient(appContext, (void *)&gWifiClientContext,
+                     &gWifiClientContext.client, gWifiClientContext.rRState,
                      &kWifiClientConfig);
 }
 

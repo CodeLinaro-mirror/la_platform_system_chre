@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "chpp/app.h"
+#include "chpp/clients.h"
 #include "chpp/clients/discovery.h"
 #include "chpp/crc.h"
 #include "chpp/link.h"
@@ -46,7 +47,7 @@ static size_t chppConsumePayload(struct ChppTransportState *context,
                                  const uint8_t *buf, size_t len);
 static size_t chppConsumeFooter(struct ChppTransportState *context,
                                 const uint8_t *buf, size_t len);
-static void chppRxAbortPacket(struct ChppTransportState *context);
+static void chppAbortRxPacket(struct ChppTransportState *context);
 #ifdef CHPP_SERVICE_ENABLED_TRANSPORT_LOOPBACK
 static void chppProcessTransportLoopbackRequest(
     struct ChppTransportState *context);
@@ -57,6 +58,7 @@ static void chppProcessTransportLoopbackResponse(
 #endif
 static void chppSetResetComplete(struct ChppTransportState *context);
 static void chppProcessResetAck(struct ChppTransportState *context);
+static void chppProcessRxPacket(struct ChppTransportState *context);
 static void chppProcessRxPayload(struct ChppTransportState *context);
 static void chppClearRxDatagram(struct ChppTransportState *context);
 static bool chppRxChecksumIsOk(const struct ChppTransportState *context);
@@ -76,8 +78,6 @@ static void chppClearTxDatagramQueue(struct ChppTransportState *context);
 static void chppTransportDoWork(struct ChppTransportState *context);
 static void chppAppendToPendingTxPacket(struct PendingTxPacket *packet,
                                         const uint8_t *buf, size_t len);
-static void chppAppendToPendingTxPacket(struct PendingTxPacket *packet,
-                                        const uint8_t *buf, size_t len);
 static const char *chppGetPacketAttrStr(uint8_t packetCode);
 static bool chppEnqueueTxDatagram(struct ChppTransportState *context,
                                   uint8_t packetCode, void *buf, size_t len);
@@ -86,6 +86,10 @@ static void chppResetTransportContext(struct ChppTransportState *context);
 static void chppReset(struct ChppTransportState *context,
                       enum ChppTransportPacketAttributes resetType,
                       enum ChppTransportErrorCode error);
+#ifdef CHPP_CLIENT_ENABLED
+struct ChppAppHeader *chppTransportGetClientRequestTimeoutResponse(
+    struct ChppTransportState *context);
+#endif
 
 /************************************************
  *  Private Functions
@@ -292,7 +296,7 @@ static size_t chppConsumeFooter(struct ChppTransportState *context,
     } else if (!chppRxChecksumIsOk(context)) {
       CHPP_LOGE("Bad checksum. seq=%" PRIu8 " len=%" PRIu16,
                 context->rxHeader.seq, context->rxHeader.length);
-      chppRxAbortPacket(context);
+      chppAbortRxPacket(context);
       chppEnqueueTxPacket(context, CHPP_TRANSPORT_ERROR_CHECKSUM);  // NACK
 
     } else if (CHPP_TRANSPORT_GET_ATTR(context->rxHeader.packetCode) ==
@@ -309,7 +313,7 @@ static size_t chppConsumeFooter(struct ChppTransportState *context,
       // Only a reset is accepted in this state
       CHPP_LOGE("RX discarded in perm fail. seq=%" PRIu8 " len=%" PRIu16,
                 context->rxHeader.seq, context->rxHeader.length);
-      chppRxAbortPacket(context);
+      chppAbortRxPacket(context);
 
     } else if (CHPP_TRANSPORT_GET_ATTR(context->rxHeader.packetCode) ==
                CHPP_TRANSPORT_ATTR_RESET_ACK) {
@@ -319,7 +323,7 @@ static size_t chppConsumeFooter(struct ChppTransportState *context,
     } else if (context->resetState == CHPP_RESET_STATE_RESETTING) {
       CHPP_LOGE("RX discarded in reset. seq=%" PRIu8 " len=%" PRIu16,
                 context->rxHeader.seq, context->rxHeader.length);
-      chppRxAbortPacket(context);
+      chppAbortRxPacket(context);
 
     } else {
       CHPP_LOGD("RX good packet. len=%" PRIu16 ", seq=%" PRIu8
@@ -327,22 +331,7 @@ static size_t chppConsumeFooter(struct ChppTransportState *context,
                 context->rxHeader.length, context->rxHeader.seq,
                 context->rxHeader.ackSeq, context->rxHeader.flags,
                 context->rxHeader.packetCode);
-
-      uint64_t now = chppGetCurrentTimeNs();
-      context->rxStatus.lastGoodPacketTimeMs =
-          (uint32_t)(now / CHPP_NSEC_PER_MSEC);
-      context->rxStatus.receivedPacketCode = context->rxHeader.packetCode;
-      chppRegisterRxAck(context);
-
-      if (context->txDatagramQueue.pending > 0) {
-        // There are packets to send out (could be new or retx)
-        chppEnqueueTxPacket(context, CHPP_TRANSPORT_ERROR_NONE);
-      }
-
-      if (context->rxHeader.length > 0) {
-        // Process payload and send ACK
-        chppProcessRxPayload(context);
-      }
+      chppProcessRxPacket(context);
     }
 
     // Done with this packet. Wait for next packet
@@ -358,7 +347,7 @@ static size_t chppConsumeFooter(struct ChppTransportState *context,
  *
  * @param context Maintains status for each transport layer instance.
  */
-static void chppRxAbortPacket(struct ChppTransportState *context) {
+static void chppAbortRxPacket(struct ChppTransportState *context) {
   size_t undoLen = 0;
   size_t undoLoc = 0;
 
@@ -540,6 +529,51 @@ static void chppProcessResetAck(struct ChppTransportState *context) {
 #else
   chppEnqueueTxPacket(context, CHPP_TRANSPORT_ERROR_NONE);
 #endif
+
+  // Inform the App Layer that a reset has completed
+  chppMutexUnlock(&context->mutex);
+  chppAppProcessReset(context->appContext);
+  chppMutexLock(&context->mutex);
+}
+
+/**
+ * Process a received, checksum-validated packet.
+ *
+ * @param context Maintains status for each transport layer instance.
+ */
+static void chppProcessRxPacket(struct ChppTransportState *context) {
+  uint64_t now = chppGetCurrentTimeNs();
+  context->rxStatus.lastGoodPacketTimeMs = (uint32_t)(now / CHPP_NSEC_PER_MSEC);
+  context->rxStatus.receivedPacketCode = context->rxHeader.packetCode;
+  chppRegisterRxAck(context);
+
+  enum ChppTransportErrorCode errorCode = CHPP_TRANSPORT_ERROR_NONE;
+  if (context->rxHeader.length > 0 &&
+      context->rxHeader.seq != context->rxStatus.expectedSeq) {
+    // Out of order payload
+    errorCode = CHPP_TRANSPORT_ERROR_ORDER;
+  }
+
+  if (context->txDatagramQueue.pending > 0 ||
+      errorCode == CHPP_TRANSPORT_ERROR_ORDER) {
+    // There are packets to send out (could be new or retx)
+    // Note: For a future ACK window > 1, makes more sense to cap the NACKs
+    // to one instead of flooding with out of order NACK errors.
+    chppEnqueueTxPacket(context, CHPP_ATTR_AND_ERROR_TO_PACKET_CODE(
+                                     CHPP_TRANSPORT_ATTR_NONE, errorCode));
+  }
+
+  if (errorCode == CHPP_TRANSPORT_ERROR_ORDER) {
+    CHPP_LOGE("Out of order RX discarded. seq=%" PRIu8 "expect=%" PRIu8
+              " len=%" PRIu16,
+              context->rxHeader.seq, context->rxStatus.expectedSeq,
+              context->rxHeader.length);
+    chppAbortRxPacket(context);
+
+  } else if (context->rxHeader.length > 0) {
+    // Process payload and send ACK
+    chppProcessRxPayload(context);
+  }
 }
 
 /**
@@ -549,7 +583,7 @@ static void chppProcessResetAck(struct ChppTransportState *context) {
  * @param context Maintains status for each transport layer instance.
  */
 static void chppProcessRxPayload(struct ChppTransportState *context) {
-  context->rxStatus.expectedSeq++;  // chppRxHeaderCheck() has already confirmed
+  context->rxStatus.expectedSeq++;  // chppProcessRxPacket() already confirms
                                     // that context->rxStatus.expectedSeq ==
                                     // context->rxHeader.seq, protecting against
                                     // duplicate and out-of-order packets.
@@ -644,19 +678,7 @@ static enum ChppTransportErrorCode chppRxHeaderCheck(
     const struct ChppTransportState *context) {
   enum ChppTransportErrorCode result = CHPP_TRANSPORT_ERROR_NONE;
 
-  bool invalidSeqNo = (context->rxHeader.seq != context->rxStatus.expectedSeq);
-  bool invalidLen = (context->rxHeader.length > CHPP_TRANSPORT_RX_MTU_BYTES);
-
-  bool hasPayload = (context->rxHeader.length > 0);
-  bool regularPacket = (CHPP_TRANSPORT_GET_ATTR(context->rxHeader.packetCode) ==
-                        CHPP_TRANSPORT_ATTR_NONE);
-
-  if (hasPayload && regularPacket && invalidSeqNo) {
-    // Note: For a future ACK window > 1, might make more sense to keep quiet
-    // instead of flooding with out of order NACK errors
-    result = CHPP_TRANSPORT_ERROR_ORDER;
-
-  } else if (hasPayload && invalidLen) {
+  if (context->rxHeader.length > CHPP_TRANSPORT_RX_MTU_BYTES) {
     result = CHPP_TRANSPORT_ERROR_HEADER;
   }
 
@@ -911,10 +933,11 @@ static void chppClearTxDatagramQueue(struct ChppTransportState *context) {
  * @param context Maintains status for each transport layer instance.
  */
 static void chppTransportDoWork(struct ChppTransportState *context) {
-  // Note: For a future ACK window >1, there needs to be a loop outside the lock
   bool havePacketForLinkLayer = false;
   struct ChppTransportHeader *txHeader;
+  struct ChppAppHeader *timeoutResponse = NULL;
 
+  // Note: For a future ACK window >1, there needs to be a loop outside the lock
   chppMutexLock(&context->mutex);
 
   if (context->txStatus.hasPacketsToSend && !context->txStatus.linkBusy) {
@@ -993,6 +1016,17 @@ static void chppTransportDoWork(struct ChppTransportState *context) {
       // here to release the contents of pendingTxPacket.
       chppLinkSendDoneCb(&context->linkParams, error);
     }
+  }
+
+#ifdef CHPP_CLIENT_ENABLED
+  timeoutResponse = chppTransportGetClientRequestTimeoutResponse(context);
+#endif
+  if (timeoutResponse != NULL) {
+    CHPP_LOGE("Response timeout H#%" PRIu8 " cmd=%" PRIu16 " ID=%" PRIu8,
+              timeoutResponse->handle, timeoutResponse->command,
+              timeoutResponse->transaction);
+    chppAppProcessRxDatagram(context->appContext, (uint8_t *)timeoutResponse,
+                             sizeof(struct ChppAppHeader));
   }
 }
 
@@ -1171,11 +1205,85 @@ static void chppReset(struct ChppTransportState *transportContext,
   chppMutexUnlock(&transportContext->mutex);
   chppTransportSendReset(transportContext, resetType, error);
 
-  // Inform the App Layer
+  // Inform the App Layer that a reset has completed
   if (resetType == CHPP_TRANSPORT_ATTR_RESET_ACK) {
     chppAppProcessReset(appContext);
-  }
+  }  // else reset is sent out. Rx of reset-ack will indicate completion.
 }
+
+/**
+ * Checks for a timed out client request and generates a timeout response if a
+ * client request timeout has occurred.
+ *
+ * @param context Maintains status for each transport layer instance.
+ * @return App layer response header if a timeout has occurred. Null otherwise.
+ */
+#ifdef CHPP_CLIENT_ENABLED
+struct ChppAppHeader *chppTransportGetClientRequestTimeoutResponse(
+    struct ChppTransportState *context) {
+  struct ChppAppHeader *response = NULL;
+
+  bool timeoutClientFound = false;
+  uint8_t timedOutClient;
+  uint16_t timedOutCmd;
+
+  chppMutexLock(&context->mutex);
+
+  if (context->appContext->nextRequestTimeoutNs <= chppGetCurrentTimeNs()) {
+    // Determine which request has timed out
+
+    uint64_t lowestTimeout = CHPP_TIME_MAX;
+    for (uint8_t clientIdx = 0;
+         clientIdx < context->appContext->registeredClientCount; clientIdx++) {
+      for (uint16_t cmdIdx = 0;
+           cmdIdx <
+           context->appContext->registeredClients[clientIdx]->rRStateCount;
+           cmdIdx++) {
+        struct ChppRequestResponseState *rRState =
+            &context->appContext->registeredClientStates[clientIdx]
+                 ->rRStates[cmdIdx];
+
+        if (rRState->requestState == CHPP_REQUEST_STATE_REQUEST_SENT &&
+            rRState->responseTimeNs != CHPP_TIME_NONE &&
+            rRState->responseTimeNs < lowestTimeout) {
+          lowestTimeout = rRState->responseTimeNs;
+          timedOutClient = clientIdx;
+          timedOutCmd = cmdIdx;
+          timeoutClientFound = true;
+        }
+      }
+    }
+
+    if (!timeoutClientFound) {
+      CHPP_LOGE("Timeout at %" PRIu64 " but no client",
+                context->appContext->nextRequestTimeoutNs);
+      chppClientRecalculateNextTimeout(context->appContext);
+    }
+  }
+
+  if (timeoutClientFound) {
+    CHPP_LOGE("Client=%" PRIu8 " cmd=%" PRIu16 " timed out", timedOutClient,
+              timedOutCmd);
+    response = chppMalloc(sizeof(struct ChppAppHeader));
+    if (response == NULL) {
+      CHPP_LOG_OOM();
+    } else {
+      response->handle = CHPP_SERVICE_HANDLE_OF_INDEX(timedOutClient);
+      response->type = CHPP_MESSAGE_TYPE_SERVICE_RESPONSE;
+      response->transaction =
+          context->appContext->registeredClientStates[timedOutClient]
+              ->rRStates[timedOutCmd]
+              .transaction;
+      response->error = CHPP_APP_ERROR_TIMEOUT;
+      response->command = timedOutCmd;
+    }
+  }
+
+  chppMutexUnlock(&context->mutex);
+
+  return response;
+}
+#endif
 
 /************************************************
  *  Public Functions
@@ -1239,7 +1347,7 @@ bool chppRxDataCb(struct ChppTransportState *context, const uint8_t *buf,
       chppGetCurrentTimeNs() >
           context->rxStatus.packetStartTimeNs + CHPP_TRANSPORT_RX_TIMEOUT_NS) {
     CHPP_LOGE("Packet RX timeout");
-    chppRxAbortPacket(context);
+    chppAbortRxPacket(context);
   }
   chppMutexUnlock(&context->mutex);
 
@@ -1295,7 +1403,7 @@ void chppRxPacketCompleteCb(struct ChppTransportState *context) {
               " len=%" PRIu16,
               context->rxStatus.state, context->rxHeader.seq,
               context->rxHeader.length);
-    chppRxAbortPacket(context);
+    chppAbortRxPacket(context);
     chppEnqueueTxPacket(context, CHPP_TRANSPORT_ERROR_HEADER);  // NACK
   }
   chppMutexUnlock(&context->mutex);
@@ -1325,46 +1433,56 @@ bool chppEnqueueTxDatagramOrFail(struct ChppTransportState *context, void *buf,
   return success;
 }
 
+// TODO(b/192359485): Consider removing this function, or making it more robust.
 void chppEnqueueTxErrorDatagram(struct ChppTransportState *context,
                                 enum ChppTransportErrorCode errorCode) {
-  switch (errorCode) {
-    case CHPP_TRANSPORT_ERROR_OOM: {
-      CHPP_LOGD("App layer enqueueing CHPP_TRANSPORT_ERROR_OOM");
-      break;
+  bool resetting = (context->resetState == CHPP_RESET_STATE_RESETTING);
+  if (resetting) {
+    CHPP_LOGE("Discarding app error 0x%" PRIx8 " (resetting)", errorCode);
+  } else {
+    switch (errorCode) {
+      case CHPP_TRANSPORT_ERROR_OOM: {
+        CHPP_LOGD("App layer enqueueing CHPP_TRANSPORT_ERROR_OOM");
+        break;
+      }
+      case CHPP_TRANSPORT_ERROR_APPLAYER: {
+        CHPP_LOGD("App layer enqueueing CHPP_TRANSPORT_ERROR_APPLAYER");
+        break;
+      }
+      default: {
+        // App layer should not invoke any other errors
+        CHPP_LOGE("App enqueueing invalid err=%" PRIu8, errorCode);
+        CHPP_DEBUG_ASSERT(false);
+      }
     }
-    case CHPP_TRANSPORT_ERROR_APPLAYER: {
-      CHPP_LOGD("App layer enqueueing CHPP_TRANSPORT_ERROR_APPLAYER");
-      break;
-    }
-    default: {
-      // App layer should not invoke any other errors
-      CHPP_LOGE("App enqueueing invalid err=%" PRIu8, errorCode);
-      CHPP_DEBUG_ASSERT(false);
-    }
+    chppEnqueueTxPacket(context, CHPP_ATTR_AND_ERROR_TO_PACKET_CODE(
+                                     CHPP_TRANSPORT_ATTR_NONE, errorCode));
   }
-  chppEnqueueTxPacket(context, CHPP_ATTR_AND_ERROR_TO_PACKET_CODE(
-                                   CHPP_TRANSPORT_ATTR_NONE, errorCode));
 }
 
 uint64_t chppTransportGetTimeUntilNextDoWorkNs(
     struct ChppTransportState *context) {
-  uint64_t time = chppGetCurrentTimeNs();
+  uint64_t currentTime = chppGetCurrentTimeNs();
+  uint64_t nextDoWorkTime = context->appContext->nextRequestTimeoutNs;
 
-  if ((!context->txStatus.hasPacketsToSend &&
-       (context->resetState != CHPP_RESET_STATE_RESETTING)) ||
-      (context->resetState == CHPP_RESET_STATE_PERMANENT_FAILURE)) {
+  if (context->txStatus.hasPacketsToSend ||
+      context->resetState == CHPP_RESET_STATE_RESETTING) {
+    nextDoWorkTime =
+        MIN(nextDoWorkTime, CHPP_TRANSPORT_TX_TIMEOUT_NS +
+                                ((context->txStatus.lastTxTimeNs == 0)
+                                     ? currentTime
+                                     : context->txStatus.lastTxTimeNs));
+  }
+
+  CHPP_LOGD("NextDoWork=%" PRIu64 " currentTime=%" PRIu64 " delta=%" PRId64,
+            nextDoWorkTime, currentTime, nextDoWorkTime - currentTime);
+
+  if (nextDoWorkTime == CHPP_TIME_MAX) {
     return CHPP_TRANSPORT_TIMEOUT_INFINITE;
-
-  } else if (context->txStatus.lastTxTimeNs == 0) {
-    // No packets sent yet
-    return CHPP_TRANSPORT_TX_TIMEOUT_NS;
-
-  } else if (time >
-             CHPP_TRANSPORT_TX_TIMEOUT_NS + context->txStatus.lastTxTimeNs) {
+  } else if (nextDoWorkTime <= currentTime) {
     return CHPP_TRANSPORT_TIMEOUT_IMMEDIATE;
-
   } else {
-    return CHPP_TRANSPORT_TX_TIMEOUT_NS + context->txStatus.lastTxTimeNs - time;
+    return nextDoWorkTime - currentTime;
   }
 }
 

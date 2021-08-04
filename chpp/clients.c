@@ -73,7 +73,6 @@ static bool chppIsClientApiReady(struct ChppClientState *clientState) {
   if (clientState->initialized) {
     switch (clientState->openState) {
       case (CHPP_OPEN_STATE_CLOSED):
-      case (CHPP_OPEN_STATE_PSEUDO_OPEN):
       case (CHPP_OPEN_STATE_WAITING_TO_OPEN): {
         // result remains false
         break;
@@ -166,6 +165,8 @@ void chppDeregisterCommonClients(struct ChppAppState *context) {
 }
 
 void chppRegisterClient(struct ChppAppState *appContext, void *clientContext,
+                        struct ChppClientState *clientState,
+                        struct ChppRequestResponseState *rRStates,
                         const struct ChppClient *newClient) {
   CHPP_NOT_NULL(newClient);
 
@@ -174,10 +175,16 @@ void chppRegisterClient(struct ChppAppState *appContext, void *clientContext,
               appContext->registeredClientCount);
 
   } else {
-    appContext->registeredClients[appContext->registeredClientCount] =
-        newClient;
+    clientState->appContext = appContext;
+    clientState->rRStates = rRStates;
+    clientState->index = appContext->registeredClientCount;
+
     appContext->registeredClientContexts[appContext->registeredClientCount] =
         clientContext;
+    appContext->registeredClientStates[appContext->registeredClientCount] =
+        clientState;
+    appContext->registeredClients[appContext->registeredClientCount] =
+        newClient;
 
     char uuidText[CHPP_SERVICE_UUID_STRING_LEN];
     chppUuidToStr(newClient->descriptor.uuid, uuidText);
@@ -211,26 +218,26 @@ void chppInitBasicClients(struct ChppAppState *context) {
 #endif
 }
 
-void chppClientInit(struct ChppClientState *clientContext, uint8_t handle) {
-  CHPP_ASSERT_LOG(!clientContext->initialized,
+void chppClientInit(struct ChppClientState *clientState, uint8_t handle) {
+  CHPP_ASSERT_LOG(!clientState->initialized,
                   "Client H#%" PRIu8 " already initialized", handle);
 
-  if (!clientContext->everInitialized) {
-    clientContext->handle = handle;
-    chppMutexInit(&clientContext->responseMutex);
-    chppConditionVariableInit(&clientContext->responseCondVar);
-    clientContext->everInitialized = true;
+  if (!clientState->everInitialized) {
+    clientState->handle = handle;
+    chppMutexInit(&clientState->responseMutex);
+    chppConditionVariableInit(&clientState->responseCondVar);
+    clientState->everInitialized = true;
   }
 
-  clientContext->initialized = true;
+  clientState->initialized = true;
 }
 
-void chppClientDeinit(struct ChppClientState *clientContext) {
-  CHPP_ASSERT_LOG(clientContext->initialized,
+void chppClientDeinit(struct ChppClientState *clientState) {
+  CHPP_ASSERT_LOG(clientState->initialized,
                   "Client H#%" PRIu8 " already deinitialized",
-                  clientContext->handle);
+                  clientState->handle);
 
-  clientContext->initialized = false;
+  clientState->initialized = false;
 }
 
 void chppDeinitBasicClients(struct ChppAppState *context) {
@@ -301,74 +308,141 @@ struct ChppAppHeader *chppAllocClientRequestCommand(
   return result;
 }
 
-void chppClientTimestampRequest(struct ChppRequestResponseState *rRState,
-                                struct ChppAppHeader *requestHeader) {
-  if (rRState->responseTimeNs == CHPP_TIME_NONE &&
-      rRState->requestTimeNs != CHPP_TIME_NONE) {
+void chppClientTimestampRequest(struct ChppClientState *clientState,
+                                struct ChppRequestResponseState *rRState,
+                                struct ChppAppHeader *requestHeader,
+                                uint64_t timeoutNs) {
+  if (rRState->requestState == CHPP_REQUEST_STATE_REQUEST_SENT) {
     CHPP_LOGE("Dupe req ID=%" PRIu8 " existing ID=%" PRIu8 " from t=%" PRIu64,
               requestHeader->transaction, rRState->transaction,
               rRState->requestTimeNs);
+
+    // Clear a possible pending timeout from the previous request
+    rRState->responseTimeNs = CHPP_TIME_MAX;
+    chppClientRecalculateNextTimeout(clientState->appContext);
   }
+
   rRState->requestTimeNs = chppGetCurrentTimeNs();
-  rRState->responseTimeNs = CHPP_TIME_NONE;
+  rRState->requestState = CHPP_REQUEST_STATE_REQUEST_SENT;
   rRState->transaction = requestHeader->transaction;
+
+  if (timeoutNs == CHPP_CLIENT_REQUEST_TIMEOUT_INFINITE) {
+    rRState->responseTimeNs = CHPP_TIME_MAX;
+
+  } else {
+    rRState->responseTimeNs = timeoutNs + rRState->requestTimeNs;
+
+    clientState->appContext->nextRequestTimeoutNs = MIN(
+        clientState->appContext->nextRequestTimeoutNs, rRState->responseTimeNs);
+  }
+
+  CHPP_LOGD("Timestamp req ID=%" PRIu8 " at t=%" PRIu64 " timeout=%" PRIu64
+            " (requested=%" PRIu64 "), next timeout=%" PRIu64,
+            rRState->transaction, rRState->requestTimeNs,
+            rRState->responseTimeNs, timeoutNs,
+            clientState->appContext->nextRequestTimeoutNs);
 }
 
-bool chppClientTimestampResponse(struct ChppRequestResponseState *rRState,
+bool chppClientTimestampResponse(struct ChppClientState *clientState,
+                                 struct ChppRequestResponseState *rRState,
                                  const struct ChppAppHeader *responseHeader) {
-  uint64_t previousResponseTime = rRState->responseTimeNs;
   bool success = false;
   uint64_t responseTime = chppGetCurrentTimeNs();
 
-  if (rRState->requestTimeNs == CHPP_TIME_NONE) {
-    CHPP_LOGE("Resp with no req t=%" PRIu64, responseTime);
+  switch (rRState->requestState) {
+    case CHPP_REQUEST_STATE_NONE: {
+      CHPP_LOGE("Resp with no req t=%" PRIu64, responseTime);
+      break;
+    }
 
-  } else if (previousResponseTime != CHPP_TIME_NONE) {
-    CHPP_LOGW("Extra response at t=%" PRIu64 " for request at t=%" PRIu64,
-              responseTime, rRState->requestTimeNs);
+    case CHPP_REQUEST_STATE_RESPONSE_RCV: {
+      CHPP_LOGE("Extra resp at t=%" PRIu64 " for req t=%" PRIu64, responseTime,
+                rRState->requestTimeNs);
+      break;
+    }
 
-  } else if (responseHeader->transaction != rRState->transaction) {
-    CHPP_LOGE("Invalid resp ID=%" PRIu8 " at t=%" PRIu64 " expected=%" PRIu8,
-              responseHeader->transaction, responseTime, rRState->transaction);
-  } else {
-    CHPP_LOGD("Received response at t=%" PRIu64 " for request at t=%" PRIu64
-              " (RTT=%" PRIu64 ")",
-              responseTime, rRState->requestTimeNs,
-              responseTime - rRState->requestTimeNs);
+    case CHPP_REQUEST_STATE_RESPONSE_TIMEOUT: {
+      CHPP_LOGE("Late resp at t=%" PRIu64 " for req t=%" PRIu64, responseTime,
+                rRState->requestTimeNs);
+      break;
+    }
+
+    case CHPP_REQUEST_STATE_REQUEST_SENT: {
+      if (responseHeader->transaction != rRState->transaction) {
+        CHPP_LOGE(
+            "Invalid resp ID=%" PRIu8 " at t=%" PRIu64 " expected=%" PRIu8,
+            responseHeader->transaction, responseTime, rRState->transaction);
+      } else {
+        rRState->requestState = (responseTime > rRState->responseTimeNs)
+                                    ? CHPP_REQUEST_STATE_RESPONSE_TIMEOUT
+                                    : CHPP_REQUEST_STATE_RESPONSE_RCV;
+        success = true;
+
+        CHPP_LOGD(
+            "Timestamp resp ID=%" PRIu8 " req t=%" PRIu64 " resp t=%" PRIu64
+            " timeout t=%" PRIu64 " (RTT=%" PRIu64 ", timeout = %s)",
+            rRState->transaction, rRState->requestTimeNs, responseTime,
+            rRState->responseTimeNs, responseTime - rRState->requestTimeNs,
+            (responseTime > rRState->responseTimeNs) ? "yes" : "no");
+      }
+      break;
+    }
+
+    default: {
+      CHPP_DEBUG_ASSERT(false);
+    }
+  }
+
+  if (success) {
+    if (rRState->responseTimeNs ==
+        clientState->appContext->nextRequestTimeoutNs) {
+      // This was the next upcoming timeout
+      chppClientRecalculateNextTimeout(clientState->appContext);
+    }
     rRState->responseTimeNs = responseTime;
-    success = true;
   }
   return success;
 }
 
 bool chppSendTimestampedRequestOrFail(struct ChppClientState *clientState,
                                       struct ChppRequestResponseState *rRState,
-                                      void *buf, size_t len) {
+                                      void *buf, size_t len,
+                                      uint64_t timeoutNs) {
   CHPP_ASSERT(len >= CHPP_APP_MIN_LEN_HEADER_WITH_TRANSACTION);
   if (!chppIsClientApiReady(clientState)) {
     CHPP_FREE_AND_NULLIFY(buf);
     return false;
   }
 
-  chppClientTimestampRequest(rRState, buf);
+  chppClientTimestampRequest(clientState, rRState, buf, timeoutNs);
   clientState->responseReady = false;
-  return chppEnqueueTxDatagramOrFail(clientState->appContext->transportContext,
-                                     buf, len);
+
+  bool success = chppEnqueueTxDatagramOrFail(
+      clientState->appContext->transportContext, buf, len);
+
+  // Failure to enqueue a TX datagram means that a request was known to be not
+  // transmitted. We explicitly set requestState to be in the NONE state, so
+  // that unintended app layer timeouts do not occur.
+  if (!success) {
+    rRState->requestState = CHPP_REQUEST_STATE_NONE;
+  }
+
+  return success;
 }
 
 bool chppSendTimestampedRequestAndWait(struct ChppClientState *clientState,
                                        struct ChppRequestResponseState *rRState,
                                        void *buf, size_t len) {
   return chppSendTimestampedRequestAndWaitTimeout(
-      clientState, rRState, buf, len, CHPP_DEFAULT_CLIENT_REQUEST_TIMEOUT_NS);
+      clientState, rRState, buf, len, CHPP_CLIENT_REQUEST_TIMEOUT_DEFAULT);
 }
 
 bool chppSendTimestampedRequestAndWaitTimeout(
     struct ChppClientState *clientState,
     struct ChppRequestResponseState *rRState, void *buf, size_t len,
     uint64_t timeoutNs) {
-  bool result =
-      chppSendTimestampedRequestOrFail(clientState, rRState, buf, len);
+  bool result = chppSendTimestampedRequestOrFail(
+      clientState, rRState, buf, len, CHPP_CLIENT_REQUEST_TIMEOUT_INFINITE);
 
   if (result) {
     chppMutexLock(&clientState->responseMutex);
@@ -379,6 +453,7 @@ bool chppSendTimestampedRequestAndWaitTimeout(
                                               timeoutNs);
     }
     if (!clientState->responseReady) {
+      rRState->requestState = CHPP_REQUEST_STATE_RESPONSE_TIMEOUT;
       CHPP_LOGE("Response timeout after %" PRIu64 " ms",
                 timeoutNs / CHPP_NSEC_PER_MSEC);
       result = false;
@@ -391,15 +466,14 @@ bool chppSendTimestampedRequestAndWaitTimeout(
 }
 
 void chppClientPseudoOpen(struct ChppClientState *clientState) {
-  if (clientState->openState == CHPP_OPEN_STATE_CLOSED) {
-    clientState->openState = CHPP_OPEN_STATE_PSEUDO_OPEN;
-  }
+  clientState->pseudoOpen = true;
 }
 
 bool chppClientSendOpenRequest(struct ChppClientState *clientState,
                                struct ChppRequestResponseState *openRRState,
-                               uint16_t openCommand, bool reopen) {
+                               uint16_t openCommand, bool blocking) {
   bool result = false;
+  uint8_t priorState = clientState->openState;
 
 #ifdef CHPP_CLIENT_ENABLED_TIMESYNC
   chppTimesyncMeasureOffset(clientState->appContext);
@@ -411,30 +485,28 @@ bool chppClientSendOpenRequest(struct ChppClientState *clientState,
   if (request == NULL) {
     CHPP_LOG_OOM();
 
-  } else if (reopen) {
-    CHPP_LOGD("Reopening service");
-    uint8_t priorState = clientState->openState;
+  } else {
     clientState->openState = CHPP_OPEN_STATE_OPENING;
-    if (!chppSendTimestampedRequestOrFail(clientState, openRRState, request,
-                                          sizeof(*request))) {
-      clientState->openState = CHPP_OPEN_STATE_CLOSED;
-      CHPP_LOGE("Failed to reopen service in state %" PRIu8, priorState);
-      if (priorState == CHPP_OPEN_STATE_PSEUDO_OPEN) {
-        clientState->openState = CHPP_OPEN_STATE_PSEUDO_OPEN;
-      }
+
+    if (blocking) {
+      CHPP_LOGD("Opening service - blocking");
+      result = chppSendTimestampedRequestAndWait(clientState, openRRState,
+                                                 request, sizeof(*request));
     } else {
-      result = true;
+      CHPP_LOGD("Opening service - non-blocking");
+      result = chppSendTimestampedRequestOrFail(
+          clientState, openRRState, request, sizeof(*request),
+          CHPP_CLIENT_REQUEST_TIMEOUT_INFINITE);
     }
 
-  } else {
-    CHPP_LOGD("Opening service");
-    clientState->openState = CHPP_OPEN_STATE_OPENING;
-    if (!chppSendTimestampedRequestAndWait(clientState, openRRState, request,
-                                           sizeof(*request))) {
+    if (!result) {
+      CHPP_LOGE("Service open fail from state=%" PRIu8 " psudo=%d blocking=%d",
+                priorState, clientState->pseudoOpen, blocking);
       clientState->openState = CHPP_OPEN_STATE_CLOSED;
-      CHPP_LOGE("Failed to open service");
+
+    } else if (blocking) {
+      result = (clientState->openState == CHPP_OPEN_STATE_OPENED);
     }
-    result = (clientState->openState == CHPP_OPEN_STATE_OPENED);
   }
 
   return result;
@@ -454,5 +526,65 @@ void chppClientProcessOpenResponse(struct ChppClientState *clientState,
   } else {
     CHPP_LOGI("Service open succeeded at service");
     clientState->openState = CHPP_OPEN_STATE_OPENED;
+  }
+}
+
+void chppClientRecalculateNextTimeout(struct ChppAppState *context) {
+  context->nextRequestTimeoutNs = CHPP_TIME_MAX;
+
+  for (uint8_t clientIdx = 0; clientIdx < context->registeredClientCount;
+       clientIdx++) {
+    for (uint16_t cmdIdx = 0;
+         cmdIdx < context->registeredClients[clientIdx]->rRStateCount;
+         cmdIdx++) {
+      struct ChppRequestResponseState *rRState =
+          &context->registeredClientStates[clientIdx]->rRStates[cmdIdx];
+
+      if (rRState->requestState == CHPP_REQUEST_STATE_REQUEST_SENT) {
+        context->nextRequestTimeoutNs =
+            MIN(context->nextRequestTimeoutNs, rRState->responseTimeNs);
+      }
+    }
+  }
+
+  CHPP_LOGD("nextReqTimeout=%" PRIu64, context->nextRequestTimeoutNs);
+}
+
+void chppClientCloseOpenRequests(struct ChppClientState *clientState,
+                                 const struct ChppClient *client,
+                                 bool clearOnly) {
+  bool recalcNeeded = false;
+
+  for (uint16_t cmdIdx = 0; cmdIdx < client->rRStateCount; cmdIdx++) {
+    if (clientState->rRStates[cmdIdx].requestState ==
+        CHPP_REQUEST_STATE_REQUEST_SENT) {
+      recalcNeeded = true;
+
+      CHPP_LOGE("Closing open req #%" PRIu16 " clear %d", cmdIdx, clearOnly);
+
+      if (clearOnly) {
+        clientState->rRStates[cmdIdx].requestState =
+            CHPP_REQUEST_STATE_RESPONSE_TIMEOUT;
+      } else {
+        struct ChppAppHeader *response =
+            chppMalloc(sizeof(struct ChppAppHeader));
+        if (response == NULL) {
+          CHPP_LOG_OOM();
+        } else {
+          response->handle = clientState->handle;
+          response->type = CHPP_MESSAGE_TYPE_SERVICE_RESPONSE;
+          response->transaction = clientState->rRStates[cmdIdx].transaction;
+          response->error = CHPP_APP_ERROR_TIMEOUT;
+          response->command = cmdIdx;
+
+          chppAppProcessRxDatagram(clientState->appContext, (uint8_t *)response,
+                                   sizeof(struct ChppAppHeader));
+        }
+      }
+    }
+  }
+
+  if (recalcNeeded) {
+    chppClientRecalculateNextTimeout(clientState->appContext);
   }
 }

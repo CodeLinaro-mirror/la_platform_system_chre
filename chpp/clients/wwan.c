@@ -59,6 +59,25 @@ static void chppWwanClientNotifyMatch(void *clientContext);
  ***********************************************/
 
 /**
+ * Structure to maintain state for the WWAN client and its Request/Response
+ * (RR) functionality.
+ */
+struct ChppWwanClientState {
+  struct ChppClientState client;     // WWAN client state
+  const struct chrePalWwanApi *api;  // WWAN PAL API
+
+  struct ChppRequestResponseState rRState[CHPP_WWAN_CLIENT_REQUEST_MAX + 1];
+
+  uint32_t capabilities;  // Cached GetCapabilities result
+};
+
+// Note: This global definition of gWwanClientContext supports only one
+// instance of the CHPP WWAN client at a time.
+struct ChppWwanClientState gWwanClientContext;
+static const struct chrePalSystemApi *gSystemApi;
+static const struct chrePalWwanCallbacks *gCallbacks;
+
+/**
  * Configuration parameters for this client
  */
 static const struct ChppClient kWwanClientConfig = {
@@ -87,31 +106,12 @@ static const struct ChppClient kWwanClientConfig = {
     // Service notification dispatch function pointer
     .deinitFunctionPtr = &chppWwanClientDeinit,
 
+    // Number of request-response states in the rRStates array.
+    .rRStateCount = ARRAY_SIZE(gWwanClientContext.rRState),
+
     // Min length is the entire header
     .minLength = sizeof(struct ChppAppHeader),
 };
-
-/**
- * Structure to maintain state for the WWAN client and its Request/Response
- * (RR) functionality.
- */
-struct ChppWwanClientState {
-  struct ChppClientState client;     // WWAN client state
-  const struct chrePalWwanApi *api;  // WWAN PAL API
-
-  struct ChppRequestResponseState open;              // Service init state
-  struct ChppRequestResponseState close;             // Service deinit state
-  struct ChppRequestResponseState getCapabilities;   // Get Capabilities state
-  struct ChppRequestResponseState getCellInfoAsync;  // Get CellInfo Async state
-
-  uint32_t capabilities;  // Cached GetCapabilities result
-};
-
-// Note: This global definition of gWwanClientContext supports only one
-// instance of the CHPP WWAN client at a time.
-struct ChppWwanClientState gWwanClientContext;
-static const struct chrePalSystemApi *gSystemApi;
-static const struct chrePalWwanCallbacks *gCallbacks;
 
 /************************************************
  *  Prototypes
@@ -157,40 +157,40 @@ static enum ChppAppErrorCode chppDispatchWwanResponse(void *clientContext,
       (struct ChppWwanClientState *)clientContext;
   enum ChppAppErrorCode error = CHPP_APP_ERROR_NONE;
 
-  switch (rxHeader->command) {
-    case CHPP_WWAN_OPEN: {
-      if (chppClientTimestampResponse(&wwanClientContext->open, rxHeader)) {
+  if (rxHeader->command > CHPP_WWAN_CLIENT_REQUEST_MAX) {
+    error = CHPP_APP_ERROR_INVALID_COMMAND;
+
+  } else if (!chppClientTimestampResponse(
+                 &wwanClientContext->client,
+                 &wwanClientContext->rRState[rxHeader->command], rxHeader)) {
+    error = CHPP_APP_ERROR_UNEXPECTED_RESPONSE;
+
+  } else {
+    switch (rxHeader->command) {
+      case CHPP_WWAN_OPEN: {
         chppClientProcessOpenResponse(&wwanClientContext->client, buf, len);
+        break;
       }
-      break;
-    }
 
-    case CHPP_WWAN_CLOSE: {
-      if (chppClientTimestampResponse(&wwanClientContext->close, rxHeader)) {
+      case CHPP_WWAN_CLOSE: {
         chppWwanCloseResult(wwanClientContext, buf, len);
+        break;
       }
-      break;
-    }
 
-    case CHPP_WWAN_GET_CAPABILITIES: {
-      if (chppClientTimestampResponse(&wwanClientContext->getCapabilities,
-                                      rxHeader)) {
+      case CHPP_WWAN_GET_CAPABILITIES: {
         chppWwanGetCapabilitiesResult(wwanClientContext, buf, len);
+        break;
       }
-      break;
-    }
 
-    case CHPP_WWAN_GET_CELLINFO_ASYNC: {
-      if (chppClientTimestampResponse(&wwanClientContext->getCellInfoAsync,
-                                      rxHeader)) {
+      case CHPP_WWAN_GET_CELLINFO_ASYNC: {
         chppWwanGetCellInfoAsyncResult(wwanClientContext, buf, len);
+        break;
       }
-      break;
-    }
 
-    default: {
-      error = CHPP_APP_ERROR_INVALID_COMMAND;
-      break;
+      default: {
+        error = CHPP_APP_ERROR_INVALID_COMMAND;
+        break;
+      }
     }
   }
 
@@ -239,13 +239,19 @@ static void chppWwanClientNotifyReset(void *clientContext) {
   struct ChppWwanClientState *wwanClientContext =
       (struct ChppWwanClientState *)clientContext;
 
-  if (wwanClientContext->client.openState != CHPP_OPEN_STATE_OPENED) {
-    CHPP_LOGW("WWAN client reset but client wasn't open");
+  chppClientCloseOpenRequests(&wwanClientContext->client, &kWwanClientConfig,
+                              false /* clearOnly */);
+
+  if (wwanClientContext->client.openState != CHPP_OPEN_STATE_OPENED &&
+      !wwanClientContext->client.pseudoOpen) {
+    CHPP_LOGW("WWAN client reset but wasn't open");
   } else {
-    CHPP_LOGI("WWAN client reopening");
-    chppClientSendOpenRequest(&gWwanClientContext.client,
-                              &gWwanClientContext.open, CHPP_WWAN_OPEN,
-                              /*reopen=*/true);
+    CHPP_LOGI("WWAN client reopening from state=%" PRIu8,
+              wwanClientContext->client.openState);
+    chppClientSendOpenRequest(&wwanClientContext->client,
+                              &wwanClientContext->rRState[CHPP_WWAN_OPEN],
+                              CHPP_WWAN_OPEN,
+                              /*blocking=*/false);
   }
 }
 
@@ -258,11 +264,12 @@ static void chppWwanClientNotifyMatch(void *clientContext) {
   struct ChppWwanClientState *wwanClientContext =
       (struct ChppWwanClientState *)clientContext;
 
-  if (wwanClientContext->client.openState == CHPP_OPEN_STATE_PSEUDO_OPEN) {
-    CHPP_LOGD("Previously pseudo-open WWAN client reopening");
-    chppClientSendOpenRequest(&gWwanClientContext.client,
-                              &gWwanClientContext.open, CHPP_WWAN_OPEN,
-                              /*reopen=*/true);
+  if (wwanClientContext->client.pseudoOpen) {
+    CHPP_LOGD("Pseudo-open WWAN client opening");
+    chppClientSendOpenRequest(&wwanClientContext->client,
+                              &wwanClientContext->rRState[CHPP_WWAN_OPEN],
+                              CHPP_WWAN_OPEN,
+                              /*blocking=*/false);
   }
 }
 
@@ -296,10 +303,7 @@ static void chppWwanGetCapabilitiesResult(
     struct ChppWwanClientState *clientContext, uint8_t *buf, size_t len) {
   if (len < sizeof(struct ChppWwanGetCapabilitiesResponse)) {
     struct ChppAppHeader *rxHeader = (struct ChppAppHeader *)buf;
-    CHPP_LOGE("GetCapabilities failed at service err=%" PRIu8, rxHeader->error);
-    if (rxHeader->error == CHPP_APP_ERROR_NONE) {
-      CHPP_LOGE("Missing err");
-    }
+    CHPP_LOGE("GetCapabilities resp. too short. err=%" PRIu8, rxHeader->error);
 
   } else {
     struct ChppWwanGetCapabilitiesParameters *result =
@@ -335,12 +339,16 @@ static void chppWwanGetCellInfoAsyncResult(
 
   struct ChppAppHeader *rxHeader = (struct ChppAppHeader *)buf;
   struct chreWwanCellInfoResult *chre = NULL;
+  uint8_t errorCode = CHRE_ERROR;
 
   if (len == sizeof(struct ChppAppHeader)) {
     // Short response length indicates an error
-    CHPP_LOGE("GetCellInfo failed at service err=%" PRIu8, rxHeader->error);
+    CHPP_LOGE("GetCellInfo resp. too short. err=%" PRIu8, rxHeader->error);
+
     if (rxHeader->error == CHPP_APP_ERROR_NONE) {
-      CHPP_LOGE("Missing err");
+      errorCode = CHPP_APP_ERROR_INVALID_LENGTH;
+    } else {
+      errorCode = chppAppErrorToChreError(rxHeader->error);
     }
 
   } else {
@@ -361,7 +369,7 @@ static void chppWwanGetCellInfoAsyncResult(
       CHPP_LOG_OOM();
     } else {
       chre->version = CHRE_WWAN_CELL_INFO_RESULT_VERSION;
-      chre->errorCode = CHRE_ERROR;
+      chre->errorCode = errorCode;
       chre->cellInfoCount = 0;
       chre->reserved = 0;
       chre->cookie = 0;
@@ -408,9 +416,10 @@ static bool chppWwanClientOpen(const struct chrePalSystemApi *systemApi,
   // Wait for discovery to complete for "open" call to succeed
   if (chppWaitForDiscoveryComplete(gWwanClientContext.client.appContext,
                                    CHPP_WWAN_DISCOVERY_TIMEOUT_MS)) {
-    result = chppClientSendOpenRequest(&gWwanClientContext.client,
-                                       &gWwanClientContext.open, CHPP_WWAN_OPEN,
-                                       /*reopen=*/false);
+    result = chppClientSendOpenRequest(
+        &gWwanClientContext.client, &gWwanClientContext.rRState[CHPP_WWAN_OPEN],
+        CHPP_WWAN_OPEN,
+        /*blocking=*/true);
   }
 
 #ifdef CHPP_WWAN_CLIENT_OPEN_ALWAYS_SUCCESS
@@ -431,11 +440,14 @@ static void chppWwanClientClose(void) {
 
   if (request == NULL) {
     CHPP_LOG_OOM();
-  } else if (chppSendTimestampedRequestAndWait(&gWwanClientContext.client,
-                                               &gWwanClientContext.close,
-                                               request, sizeof(*request))) {
+  } else if (chppSendTimestampedRequestAndWait(
+                 &gWwanClientContext.client,
+                 &gWwanClientContext.rRState[CHPP_WWAN_CLOSE], request,
+                 sizeof(*request))) {
     gWwanClientContext.client.openState = CHPP_OPEN_STATE_CLOSED;
     gWwanClientContext.capabilities = CHRE_WWAN_CAPABILITIES_NONE;
+    chppClientCloseOpenRequests(&gWwanClientContext.client, &kWwanClientConfig,
+                                true /* clearOnly */);
   }
 }
 
@@ -463,9 +475,10 @@ static uint32_t chppWwanClientGetCapabilities(void) {
     if (request == NULL) {
       CHPP_LOG_OOM();
     } else {
-      if (chppSendTimestampedRequestAndWait(&gWwanClientContext.client,
-                                            &gWwanClientContext.getCapabilities,
-                                            request, sizeof(*request))) {
+      if (chppSendTimestampedRequestAndWait(
+              &gWwanClientContext.client,
+              &gWwanClientContext.rRState[CHPP_WWAN_GET_CAPABILITIES], request,
+              sizeof(*request))) {
         // Success. gWwanClientContext.capabilities is now populated
         capabilities = gWwanClientContext.capabilities;
       }
@@ -492,8 +505,9 @@ static bool chppWwanClientGetCellInfoAsync(void) {
     CHPP_LOG_OOM();
   } else {
     result = chppSendTimestampedRequestOrFail(
-        &gWwanClientContext.client, &gWwanClientContext.getCellInfoAsync,
-        request, sizeof(*request));
+        &gWwanClientContext.client,
+        &gWwanClientContext.rRState[CHPP_WWAN_GET_CELLINFO_ASYNC], request,
+        sizeof(*request), CHPP_CLIENT_REQUEST_TIMEOUT_DEFAULT);
   }
 
   return result;
@@ -517,8 +531,8 @@ static void chppWwanClientReleaseCellInfoResult(
  ***********************************************/
 
 void chppRegisterWwanClient(struct ChppAppState *appContext) {
-  gWwanClientContext.client.appContext = appContext;
   chppRegisterClient(appContext, (void *)&gWwanClientContext,
+                     &gWwanClientContext.client, gWwanClientContext.rRState,
                      &kWwanClientConfig);
 }
 

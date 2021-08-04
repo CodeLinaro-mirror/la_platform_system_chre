@@ -67,6 +67,10 @@ void Manager::handleMessageFromHost(uint32_t senderInstanceId,
   uint32_t messageType = hostData->messageType;
   if (senderInstanceId != CHRE_INSTANCE_ID) {
     LOGE("Incorrect sender instance id: %" PRIu32, senderInstanceId);
+  } else if (messageType == chre_stress_test_MessageType_TEST_HOST_RESTARTED) {
+    // Do nothing and only update the host endpoint
+    mHostEndpoint = hostData->hostEndpoint;
+    success = true;
   } else if (messageType != chre_stress_test_MessageType_TEST_COMMAND) {
     LOGE("Invalid message type %" PRIu32, messageType);
   } else if (mHostEndpoint.has_value() &&
@@ -89,7 +93,7 @@ void Manager::handleMessageFromHost(uint32_t senderInstanceId,
 
       success = true;
       switch (testCommand.feature) {
-        case chre_stress_test_TestCommand_Feature_WIFI: {
+        case chre_stress_test_TestCommand_Feature_WIFI_ON_DEMAND_SCAN: {
           handleWifiStartCommand(testCommand.start);
           break;
         }
@@ -103,6 +107,10 @@ void Manager::handleMessageFromHost(uint32_t senderInstanceId,
         }
         case chre_stress_test_TestCommand_Feature_WWAN: {
           handleWwanStartCommand(testCommand.start);
+          break;
+        }
+        case chre_stress_test_TestCommand_Feature_WIFI_SCAN_MONITOR: {
+          handleWifiScanMonitoringCommand(testCommand.start);
           break;
         }
         default: {
@@ -164,20 +172,9 @@ void Manager::handleDataFromChre(uint16_t eventType, const void *eventData) {
 
 void Manager::handleTimerEvent(const uint32_t *handle) {
   if (*handle == mWifiScanTimerHandle) {
-    if (mWifiScanAsyncRequest.has_value()) {
-      if (chreGetTime() > (mWifiScanAsyncRequest->requestTimeNs +
-                           CHRE_WIFI_SCAN_RESULT_TIMEOUT_NS)) {
-        sendFailure("Prev WiFi scan did not complete in time");
-      }
-    } else {
-      bool success = chreWifiRequestScanAsyncDefault(&kOnDemandWifiScanCookie);
-      LOGI("Requested on demand wifi success ? %d", success);
-      if (success) {
-        mWifiScanAsyncRequest = AsyncRequest(&kOnDemandWifiScanCookie);
-      }
-    }
-
-    requestDelayedWifiScan();
+    handleDelayedWifiTimer();
+  } else if (*handle == mWifiScanAsyncTimerHandle) {
+    sendFailure("WiFi scan request timed out");
   } else if (*handle == mGnssLocationTimerHandle) {
     makeGnssLocationRequest();
   } else if (*handle == mGnssMeasurementTimerHandle) {
@@ -190,8 +187,34 @@ void Manager::handleTimerEvent(const uint32_t *handle) {
     sendFailure("GNSS measurement async result timed out");
   } else if (*handle == mWwanTimerHandle) {
     makeWwanCellInfoRequest();
+  } else if (*handle == mWifiScanMonitorAsyncTimerHandle) {
+    sendFailure("WiFi scan monitor request timed out");
   } else {
     sendFailure("Unknown timer handle");
+  }
+}
+
+void Manager::handleDelayedWifiTimer() {
+  // NOTE: We set the maxScanAgeMs to something smaller than the WiFi
+  // scan periodicity to ensure new scans are generated.
+  static const struct chreWifiScanParams params = {
+      /*.scanType=*/CHRE_WIFI_SCAN_TYPE_NO_PREFERENCE,
+      /*.maxScanAgeMs=*/2000,  // 2 seconds
+      /*.frequencyListLen=*/0,
+      /*.frequencyList=*/NULL,
+      /*.ssidListLen=*/0,
+      /*.ssidList=*/NULL,
+      /*.radioChainPref=*/CHRE_WIFI_RADIO_CHAIN_PREF_DEFAULT,
+      /*.channelSet=*/CHRE_WIFI_CHANNEL_SET_NON_DFS};
+
+  bool success = chreWifiRequestScanAsync(&params, &kOnDemandWifiScanCookie);
+  LOGI("Requested on demand wifi success ? %d", success);
+  if (!success) {
+    sendFailure("Failed to make WiFi scan request");
+  } else {
+    mWifiScanAsyncRequest = AsyncRequest(&kOnDemandWifiScanCookie);
+    setTimer(CHRE_WIFI_SCAN_RESULT_TIMEOUT_NS, true /* oneShot */,
+             &mWifiScanAsyncTimerHandle);
   }
 }
 
@@ -209,7 +232,18 @@ void Manager::handleWifiAsyncResult(const chreAsyncResult *result) {
       sendFailure("On-demand scan cookie mismatch");
     }
 
+    cancelTimer(&mWifiScanAsyncTimerHandle);
     mWifiScanAsyncRequest.reset();
+    requestDelayedWifiScan();
+  } else if (result->requestType ==
+             CHRE_WIFI_REQUEST_TYPE_CONFIGURE_SCAN_MONITOR) {
+    if (!result->success) {
+      LOGE("Scan monitor async failure: code %" PRIu8, result->errorCode);
+      sendFailure("Scan monitor async failed");
+    }
+
+    cancelTimer(&mWifiScanMonitorAsyncTimerHandle);
+    mWifiScanMonitorEnabled = (result->cookie != nullptr);
   } else {
     sendFailure("Unknown WiFi async result type");
   }
@@ -242,17 +276,34 @@ void Manager::validateGnssAsyncResult(const chreAsyncResult *result,
   request.reset();
 }
 
-void Manager::handleGnssLocationEvent(const chreGnssLocationEvent *event) {
-  LOGI("Received GNSS location event at %" PRIu64 " ns", event->timestamp);
+void Manager::checkTimestamp(uint64_t timestamp, uint64_t pastTimestamp) {
+  if (timestamp < pastTimestamp) {
+    sendFailure("Timestamp was too old");
+  } else if (timestamp == pastTimestamp) {
+    sendFailure("Timestamp was duplicate");
+  }
+}
 
-  // TODO(b/186868033): Check results
+void Manager::handleGnssLocationEvent(const chreGnssLocationEvent *event) {
+  LOGI("Received GNSS location event at %" PRIu64 " ms", event->timestamp);
+
+  checkTimestamp(event->timestamp, mPrevGnssLocationEventTimestampMs);
+  mPrevGnssLocationEventTimestampMs = event->timestamp;
 }
 
 void Manager::handleGnssDataEvent(const chreGnssDataEvent *event) {
-  LOGI("Received GNSS measurement event at %" PRIu64 " ns",
-       event->clock.time_ns);
+  static uint32_t sPrevDiscontCount = 0;
+  LOGI("Received GNSS measurement event at %" PRIu64 " ns count %" PRIu32
+       " flags 0x%" PRIx16,
+       event->clock.time_ns, event->clock.hw_clock_discontinuity_count,
+       event->clock.flags);
 
-  // TODO(b/186868033): Check results
+  if (sPrevDiscontCount == event->clock.hw_clock_discontinuity_count) {
+    checkTimestamp(event->clock.time_ns, mPrevGnssMeasurementEventTimestampNs);
+  }
+
+  sPrevDiscontCount = event->clock.hw_clock_discontinuity_count;
+  mPrevGnssMeasurementEventTimestampNs = event->clock.time_ns;
 }
 
 void Manager::handleWifiScanEvent(const chreWifiScanEvent *event) {
@@ -260,18 +311,35 @@ void Manager::handleWifiScanEvent(const chreWifiScanEvent *event) {
        " results at %" PRIu64 " ns",
        event->scanType, event->resultCount, event->referenceTime);
 
-  // TODO(b/186868033): Check results
+  if (event->eventIndex == 0) {
+    checkTimestamp(event->referenceTime, mPrevWifiScanEventTimestampNs);
+    mPrevWifiScanEventTimestampNs = event->referenceTime;
+  }
+
+  if (mWifiScanMonitorEnabled) {
+    chreSendMessageToHostEndpoint(
+        nullptr, 0,
+        chre_stress_test_MessageType_TEST_WIFI_SCAN_MONITOR_TRIGGERED,
+        mHostEndpoint.value(), nullptr /* freeCallback */);
+  }
 }
 
 void Manager::handleCellInfoResult(const chreWwanCellInfoResult *event) {
-  LOGI("Received cell info result");
+  LOGI("Received %" PRIu8 " cell info results", event->cellInfoCount);
 
   mWwanCellInfoAsyncRequest.reset();
   if (event->errorCode != CHRE_ERROR_NONE) {
     LOGE("Cell info request failed with error code %" PRIu8, event->errorCode);
     sendFailure("Cell info request failed");
-  } else {
-    // TODO(b/186868033): Check results
+  } else if (event->cellInfoCount > 0) {
+    uint64_t maxTimestamp = 0;
+    for (uint8_t i = 0; i < event->cellInfoCount; i++) {
+      maxTimestamp = MAX(maxTimestamp, event->cells[i].timeStamp);
+      checkTimestamp(event->cells[i].timeStamp,
+                     mPrevWwanCellInfoEventTimestampNs);
+    }
+
+    mPrevWwanCellInfoEventTimestampNs = maxTimestamp;
   }
 }
 
@@ -333,6 +401,24 @@ void Manager::handleWwanStartCommand(bool start) {
     }
   } else {
     sendFailure("Platform has no WWAN cell info capability");
+  }
+}
+
+void Manager::handleWifiScanMonitoringCommand(bool start) {
+  if (chreWifiGetCapabilities() & CHRE_WIFI_CAPABILITIES_SCAN_MONITORING) {
+    const uint32_t kWifiScanMonitorEnabledCookie = 0x1234;
+    bool success = chreWifiConfigureScanMonitorAsync(
+        start, start ? &kWifiScanMonitorEnabledCookie : nullptr);
+    LOGI("Scan monitor enable %d request success ? %d", start, success);
+
+    if (!success) {
+      sendFailure("Scan monitor request failed");
+    } else {
+      setTimer(CHRE_ASYNC_RESULT_TIMEOUT_NS, true /* oneShot */,
+               &mWifiScanMonitorAsyncTimerHandle);
+    }
+  } else {
+    sendFailure("Platform has no WiFi scan monitoring capability");
   }
 }
 
@@ -407,6 +493,8 @@ void Manager::makeGnssMeasurementRequest() {
                                                    &kGnssMeasurementCookie);
   } else {
     success = chreGnssMeasurementSessionStopAsync(&kGnssMeasurementCookie);
+    // Reset the previous timestamp, since the GNSS internal clock may reset.
+    mPrevGnssMeasurementEventTimestampNs = 0;
   }
 
   LOGI("Configure GNSS measurement interval %" PRIu32 " ms success ? %d",

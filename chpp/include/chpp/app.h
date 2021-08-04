@@ -38,7 +38,7 @@ extern "C" {
  * predefined services), if not defined by the build system.
  */
 #ifndef CHPP_MAX_REGISTERED_SERVICES
-#define CHPP_MAX_REGISTERED_SERVICES 5
+#define CHPP_MAX_REGISTERED_SERVICES 1
 #endif
 
 /**
@@ -46,7 +46,7 @@ extern "C" {
  * predefined clients), if not defined by the build system.
  */
 #ifndef CHPP_MAX_REGISTERED_CLIENTS
-#define CHPP_MAX_REGISTERED_CLIENTS 5
+#define CHPP_MAX_REGISTERED_CLIENTS 1
 #endif
 
 /**
@@ -146,6 +146,8 @@ enum ChppAppErrorCode {
   CHPP_APP_ERROR_NOT_READY = 11,
   //! Error outside of CHPP (e.g. PAL API)
   CHPP_APP_ERROR_BEYOND_CHPP = 12,
+  //! Response not matching a pending request
+  CHPP_APP_ERROR_UNEXPECTED_RESPONSE = 13,
   //! Unspecified failure
   CHPP_APP_ERROR_UNSPECIFIED = 255
 };
@@ -155,10 +157,9 @@ enum ChppAppErrorCode {
  */
 enum ChppOpenState {
   CHPP_OPEN_STATE_CLOSED = 0,           // Closed
-  CHPP_OPEN_STATE_PSEUDO_OPEN = 1,      // Closed but open returns success
-  CHPP_OPEN_STATE_OPENING = 2,          // Enables the open request to pass
-  CHPP_OPEN_STATE_WAITING_TO_OPEN = 3,  // Waiting for open response
-  CHPP_OPEN_STATE_OPENED = 4,           // Opened
+  CHPP_OPEN_STATE_OPENING = 1,          // Enables the open request to pass
+  CHPP_OPEN_STATE_WAITING_TO_OPEN = 2,  // Waiting for open response
+  CHPP_OPEN_STATE_OPENED = 3,           // Opened
 };
 
 /**
@@ -314,8 +315,22 @@ struct ChppClient {
   //! Pointer to the function that deinitializes the client.
   ChppClientDeinitFunction *deinitFunctionPtr;
 
+  //! Number of request-response states in the rRStates array. This is a
+  //! uint16_t to match the uint16_t command in struct ChppAppHeader.
+  uint16_t rRStateCount;
+
   //! Minimum valid length of datagrams for the service.
   size_t minLength;
+};
+
+/**
+ * Request status for clients.
+ */
+enum ChppRequestState {
+  CHPP_REQUEST_STATE_NONE = 0,              // No request sent ever
+  CHPP_REQUEST_STATE_REQUEST_SENT = 1,      // Sent but no response yet
+  CHPP_REQUEST_STATE_RESPONSE_RCV = 2,      // Sent and response received
+  CHPP_REQUEST_STATE_RESPONSE_TIMEOUT = 3,  // Timeout. Responded as need be
 };
 
 /**
@@ -325,9 +340,15 @@ struct ChppClient {
  * client or service (one per every every request/response functionality).
  */
 struct ChppRequestResponseState {
-  uint64_t requestTimeNs;   // Time of the last request
-  uint64_t responseTimeNs;  // Time of the last response
-  uint8_t transaction;      // Transaction ID for the last request/response
+  uint64_t requestTimeNs;  // Time of the last request
+  uint64_t
+      responseTimeNs;  // If requestState is CHPP_REQUEST_STATE_REQUEST_SENT,
+                       // indicates the timeout time for the request
+                       // If requestState is CHPP_REQUEST_STATE_RESPONSE_RCV,
+                       // indicates when the response was received
+
+  uint8_t requestState;  // From enum ChppRequestState
+  uint8_t transaction;   // Transaction ID for the last request/response
 };
 
 /**
@@ -357,11 +378,16 @@ struct ChppAppState {
 
   void *registeredServiceContexts[CHPP_MAX_REGISTERED_SERVICES];
 
-  uint8_t registeredClientCount;  // Number of services currently registered
+  uint8_t registeredClientCount;  // Number of clients currently registered
 
   const struct ChppClient *registeredClients[CHPP_MAX_REGISTERED_CLIENTS];
 
+  const struct ChppClientState
+      *registeredClientStates[CHPP_MAX_REGISTERED_CLIENTS];
+
   void *registeredClientContexts[CHPP_MAX_REGISTERED_CLIENTS];
+
+  uint64_t nextRequestTimeoutNs;
 
   uint8_t
       clientIndexOfServiceIndex[CHPP_MAX_DISCOVERED_SERVICES];  // Lookup table
@@ -444,13 +470,13 @@ void chppAppProcessRxDatagram(struct ChppAppState *context, uint8_t *buf,
                               size_t len);
 
 /**
- * Used by the transport layer to notify the app layer of a received reset. In
- * turn, this function notifies clients and services to allow them to reset or
- * recover state as necessary.
+ * Used by the transport layer to notify the app layer of a reset during
+ * operation. This function is called after the transport layer has sent a reset
+ * or reset-ack packet.
+ * In turn, this function notifies clients and services to allow them to reset
+ * or recover state as necessary.
  *
  * @param context Maintains status for each app layer instance.
- * @param buf Input data. Cannot be null.
- * @param len Length of input data in bytes.
  */
 void chppAppProcessReset(struct ChppAppState *context);
 
