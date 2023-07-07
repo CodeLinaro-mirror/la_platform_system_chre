@@ -22,6 +22,7 @@
 #include "chre/platform/host_link.h"
 #include "chre/platform/log.h"
 #include "chre/platform/shared/host_protocol_chre.h"
+#include "chre/platform/shared/log_buffer_manager.h"
 #include "chre/platform/shared/nanoapp_load_manager.h"
 #include "chre/platform/system_time.h"
 #include "chre/platform/system_timer.h"
@@ -34,6 +35,35 @@
 #include "ipi.h"
 #include "ipi_id.h"
 #include "scp_dram_region.h"
+
+// Because the LOGx macros are being redirected to logcat through
+// HostLink::sendLogMessageV2 and HostLink::send, calling them from
+// inside HostLink impl could result in endless recursion.
+// So redefine them to just printf function to SCP console.
+#if CHRE_MINIMUM_LOG_LEVEL >= CHRE_LOG_LEVEL_ERROR
+#undef LOGE
+#define LOGE(fmt, arg...) PRINTF_E("[CHRE]" fmt "\n", ##arg)
+#endif
+
+#if CHRE_MINIMUM_LOG_LEVEL >= CHRE_LOG_LEVEL_WARN
+#undef LOGW
+#define LOGW(fmt, arg...) PRINTF_W("[CHRE]" fmt "\n", ##arg)
+#endif
+
+#if CHRE_MINIMUM_LOG_LEVEL >= CHRE_LOG_LEVEL_INFO
+#undef LOGI
+#define LOGI(fmt, arg...) PRINTF_I("[CHRE]" fmt "\n", ##arg)
+#endif
+
+#if CHRE_MINIMUM_LOG_LEVEL >= CHRE_LOG_LEVEL_DEBUG
+#undef LOGD
+#define LOGD(fmt, arg...) PRINTF_D("[CHRE]" fmt "\n", ##arg)
+#endif
+
+#if CHRE_MINIMUM_LOG_LEVEL >= CHRE_LOG_LEVEL_VERBOSE
+#undef LOGV
+#define LOGV(fmt, arg...) PRINTF_D("[CHRE]" fmt "\n", ##arg)
+#endif
 
 namespace chre {
 namespace {
@@ -121,12 +151,8 @@ struct PendingMessage {
   } data;
 };
 
-constexpr size_t kOutboundQueueSize = 32;
-// TODO(b/272061818): static class constructor not initialzed properly.
-// Use a dynamically allocated singleton for now as a work around.
-// FixedSizeBlockingQueue<PendingMessage, kOutboundQueueSize> gOutboundQueue;
-typedef Singleton<FixedSizeBlockingQueue<PendingMessage, kOutboundQueueSize>>
-    gOutboundQueue;
+constexpr size_t kOutboundQueueSize = 100;
+FixedSizeBlockingQueue<PendingMessage, kOutboundQueueSize> gOutboundQueue;
 
 typedef void(MessageBuilderFunction)(ChreFlatBufferBuilder &builder,
                                      void *cookie);
@@ -135,20 +161,11 @@ inline HostCommsManager &getHostCommsManager() {
   return EventLoopManagerSingleton::get()->getHostCommsManager();
 }
 
-bool generateMessageFromBuilder(ChreFlatBufferBuilder *builder,
-                                bool isEncodedLogMessage) {
+bool generateMessageFromBuilder(ChreFlatBufferBuilder *builder) {
   CHRE_ASSERT(builder != nullptr);
   LOGV("%s: message size %d", __func__, builder->GetSize());
   bool result =
       HostLinkBase::send(builder->GetBufferPointer(), builder->GetSize());
-
-#ifdef CHRE_USE_BUFFERED_LOGGING
-  if (isEncodedLogMessage && LogBufferManagerSingleton::isInitialized()) {
-    LogBufferManagerSingleton::get()->onLogsSentToHost();
-  }
-#else
-  UNUSED_VAR(isEncodedLogMessage);
-#endif
 
   // clean up
   builder->~ChreFlatBufferBuilder();
@@ -181,8 +198,8 @@ int generateHubInfoResponse(uint16_t hostClientId) {
   constexpr char kHubName[] = "CHRE on Tinysys";
   constexpr char kVendor[] = "Google";
   constexpr char kToolchain[] =
-      "Hexagon Tools 8.x (clang " STRINGIFY(__clang_major__) "." STRINGIFY(
-          __clang_minor__) "." STRINGIFY(__clang_patchlevel__) ")";
+      "Clang " STRINGIFY(__clang_major__) "." STRINGIFY(
+          __clang_minor__) "." STRINGIFY(__clang_patchlevel__);
   constexpr uint32_t kLegacyPlatformVersion = 0;
   constexpr uint32_t kLegacyToolchainVersion =
       ((__clang_major__ & 0xFF) << 24) | ((__clang_minor__ & 0xFF) << 16) |
@@ -227,9 +244,7 @@ bool dequeueMessage(PendingMessage pendingMsg) {
     case PendingMessageType::SelfTestResponse:
     case PendingMessageType::MetricLog:
     case PendingMessageType::NanConfigurationRequest:
-      result = generateMessageFromBuilder(
-          pendingMsg.data.builder,
-          pendingMsg.type == PendingMessageType::EncodedLogMessage);
+      result = generateMessageFromBuilder(pendingMsg.data.builder);
       break;
 
     default:
@@ -247,7 +262,7 @@ bool dequeueMessage(PendingMessage pendingMsg) {
  * @return true if the message was successfully added to the queue.
  */
 bool enqueueMessage(PendingMessage pendingMsg) {
-  return gOutboundQueue::get()->push(pendingMsg);
+  return gOutboundQueue.push(pendingMsg);
 }
 
 /**
@@ -327,14 +342,16 @@ void handleUnloadNanoappCallback(uint16_t /*type*/, void *data,
   }
 
   constexpr size_t kInitialBufferSize = 52;
-  ChreFlatBufferBuilder builder(kInitialBufferSize);
-  HostProtocolChre::encodeUnloadNanoappResponse(builder, cbData->hostClientId,
+  auto builder = MakeUnique<ChreFlatBufferBuilder>(kInitialBufferSize);
+  HostProtocolChre::encodeUnloadNanoappResponse(*builder, cbData->hostClientId,
                                                 cbData->transactionId, success);
 
-  if (!getHostCommsManager().send(builder.GetBufferPointer(),
-                                  builder.GetSize())) {
+  if (!enqueueMessage(PendingMessage(PendingMessageType::UnloadNanoappResponse,
+                                     builder.get()))) {
     LOGE("Failed to send unload response to host: %x transactionID: 0x%x",
          cbData->hostClientId, cbData->transactionId);
+  } else {
+    builder.release();
   }
 
   memoryFree(data);
@@ -356,7 +373,6 @@ HostLinkBase::HostLinkBase() {
 
 HostLinkBase::~HostLinkBase() {
   LOGV("HostLinkBase::%s", __func__);
-  gOutboundQueue::deinit();
 }
 
 void HostLinkBase::vChreReceiveTask(void *pvParameters) {
@@ -376,7 +392,7 @@ void HostLinkBase::vChreReceiveTask(void *pvParameters) {
 
 void HostLinkBase::vChreSendTask(void *pvParameters) {
   while (true) {
-    auto msg = gOutboundQueue::get()->pop();
+    auto msg = gOutboundQueue.pop();
     dequeueMessage(msg);
   }
 }
@@ -444,6 +460,10 @@ void HostLinkBase::initializeIpi(void) {
                                    kBackgroundTaskStackSize, (void *)0,
                                    kBackgroundTaskPriority, NULL)) {
     LOGE("%s failed to create ipi receiver task", __func__);
+  } else if (pdPASS != xTaskCreate(vChreSendTask, "CHRE_SEND",
+                                   kBackgroundTaskStackSize, (void *)0,
+                                   kBackgroundTaskPriority, NULL)) {
+    LOGE("%s failed to create ipi outbound message queue task", __func__);
   } else if (IPI_ACTION_DONE !=
              (ret = ipi_register(IPI_IN_C_HOST_SCP_CHRE, (void *)chreIpiHandler,
                                  (void *)this, (void *)&gChreIpiRecvData[0]))) {
@@ -456,15 +476,8 @@ void HostLinkBase::initializeIpi(void) {
     success = true;
   }
 
-  if (success) {
-    gOutboundQueue::init();
-    success = (pdPASS == xTaskCreate(vChreSendTask, "CHRE_SEND",
-                                     kBackgroundTaskStackSize, (void *)0,
-                                     kBackgroundTaskPriority, NULL));
-  }
-
   if (!success) {
-    FATAL_ERROR();
+    FATAL_ERROR("HostLinkBase::initializeIpi() failed");
   }
 }
 
@@ -484,7 +497,8 @@ void HostLinkBase::receive(HostLinkBase *instance, void *message,
 
 bool HostLinkBase::send(uint8_t *data, size_t dataLen) {
   LOGV("HostLinkBase::%s: %zu, %p", __func__, dataLen, data);
-  const int kIpiSendTimeoutMs = 5;
+  constexpr int kIpiSendTimeoutMs = 100;
+  constexpr int kIpiResponseTimeoutMs = 100;
   struct ScpChreIpiMsg msg;
   msg.magic = SCP_CHRE_MAGIC;
   msg.size = dataLen;
@@ -502,9 +516,9 @@ bool HostLinkBase::send(uint8_t *data, size_t dataLen) {
 #endif
 
   // NB: len param for ipi_send is in number of 32-bit words
-  int ret =
-      ipi_send_compl(IPI_OUT_C_SCP_HOST_CHRE, &msg,
-                     sizeof(msg) / sizeof(uint32_t), kIpiSendTimeoutMs, 10);
+  int ret = ipi_send_compl(IPI_OUT_C_SCP_HOST_CHRE, &msg,
+                           sizeof(msg) / sizeof(uint32_t), kIpiSendTimeoutMs,
+                           kIpiResponseTimeoutMs);
   if (ret) {
     LOGE("chre ipi send fail(%d)", ret);
   } else {
@@ -532,11 +546,40 @@ void HostLinkBase::sendTimeSyncRequest() {
   // TODO(b/263958729): Implement this.
 }
 
-void HostLinkBase::sendLogMessageV2(const uint8_t * /*logMessage*/,
+void HostLinkBase::sendLogMessageV2(const uint8_t *logMessage,
                                     size_t logMessageSize,
-                                    uint32_t /*num_logs_dropped*/) {
+                                    uint32_t numLogsDropped) {
   LOGV("%s: size %zu", __func__, logMessageSize);
-  // TODO(b/263958729): Implement this.
+  struct LogMessageData {
+    const uint8_t *logMsg;
+    size_t logMsgSize;
+    uint32_t numLogsDropped;
+  };
+
+  LogMessageData logMessageData{logMessage, logMessageSize, numLogsDropped};
+
+  auto msgBuilder = [](ChreFlatBufferBuilder &builder, void *cookie) {
+    const auto *data = static_cast<const LogMessageData *>(cookie);
+    HostProtocolChre::encodeLogMessagesV2(
+        builder, data->logMsg, data->logMsgSize, data->numLogsDropped);
+  };
+
+  constexpr size_t kInitialSize = 128;
+  bool result = false;
+  if (isInitialized()) {
+    result = buildAndEnqueueMessage(
+        PendingMessageType::EncodedLogMessage,
+        kInitialSize + logMessageSize + sizeof(numLogsDropped), msgBuilder,
+        &logMessageData);
+  }
+
+#ifdef CHRE_USE_BUFFERED_LOGGING
+  if (LogBufferManagerSingleton::isInitialized()) {
+    LogBufferManagerSingleton::get()->onLogsSentToHost(result);
+  }
+#else
+  UNUSED_VAR(result);
+#endif
 }
 
 bool HostLink::sendMessage(HostMessage const *message) {
@@ -701,4 +744,23 @@ void HostMessageHandlers::handleSelfTestRequest(uint16_t hostClientId) {
 void HostMessageHandlers::handleNanConfigurationUpdate(bool /* enabled */) {
   LOGE("%s NAN unsupported.", __func__);
 }
+
+void sendAudioRequest() {
+  auto msgBuilder = [](ChreFlatBufferBuilder &builder, void * /*cookie*/) {
+    HostProtocolChre::encodeLowPowerMicAccessRequest(builder);
+  };
+  constexpr size_t kInitialSize = 32;
+  buildAndEnqueueMessage(PendingMessageType::LowPowerMicAccessRequest,
+                         kInitialSize, msgBuilder, /* cookie= */ nullptr);
+}
+
+void sendAudioRelease() {
+  auto msgBuilder = [](ChreFlatBufferBuilder &builder, void * /*cookie*/) {
+    HostProtocolChre::encodeLowPowerMicAccessRelease(builder);
+  };
+  constexpr size_t kInitialSize = 32;
+  buildAndEnqueueMessage(PendingMessageType::LowPowerMicAccessRelease,
+                         kInitialSize, msgBuilder, /* cookie= */ nullptr);
+}
+
 }  // namespace chre
