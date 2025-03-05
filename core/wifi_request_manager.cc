@@ -315,6 +315,9 @@ void WifiRequestManager::handleScanRequestTimeout() {
   } else {
     EventLoopManagerSingleton::get()->getSystemHealthMonitor().onFailure(
         HealthCheckId::WifiScanResponseTimeout);
+    // Reset the scan accumulator logic to prevent interference with the next
+    // scan request.
+    resetScanEventResultCountAccumulator();
     mPendingScanRequests.pop();
     dispatchQueuedScanRequests(true /* postAsyncResult */);
   }
@@ -386,6 +389,10 @@ bool WifiRequestManager::requestScan(Nanoapp *nanoapp,
     } else {
       success = true;
     }
+  }
+
+  if (success) {
+    addWifiScanRequestLog(nanoapp->getInstanceId(), params);
   }
 
   return success;
@@ -671,25 +678,26 @@ void WifiRequestManager::handleNanServiceSubscriptionCanceledEvent(
 }
 
 void WifiRequestManager::logStateToBuffer(DebugDumpWrapper &debugDump) const {
-  debugDump.print("\nWifi scan monitor %s\n",
+  debugDump.print("\nWIFI:\n");
+  debugDump.print(" Scan monitor: %s\n",
                   scanMonitorIsEnabled() ? "enabled" : "disabled");
 
   if (scanMonitorIsEnabled()) {
-    debugDump.print(" Wifi scan monitor enabled nanoapps:\n");
+    debugDump.print(" Scan monitor nanoapps:\n");
     for (uint16_t instanceId : mScanMonitorNanoapps) {
       debugDump.print("  nappId=%" PRIu16 "\n", instanceId);
     }
   }
 
   if (!mPendingScanRequests.empty()) {
-    debugDump.print(" Wifi scan request queue:\n");
+    debugDump.print(" Pending scan requests:\n");
     for (const auto &request : mPendingScanRequests) {
       debugDump.print(" nappId=%" PRIu16, request.nanoappInstanceId);
     }
   }
 
   if (!mPendingScanMonitorRequests.empty()) {
-    debugDump.print(" Wifi transition queue:\n");
+    debugDump.print(" Pending scan monitor requests:\n");
     for (const auto &transition : mPendingScanMonitorRequests) {
       debugDump.print("  enable=%s nappId=%" PRIu16 "\n",
                       transition.enable ? "true" : "false",
@@ -697,7 +705,7 @@ void WifiRequestManager::logStateToBuffer(DebugDumpWrapper &debugDump) const {
     }
   }
 
-  debugDump.print(" Last %zu wifi scan requests:\n",
+  debugDump.print(" Last %zu scan requests:\n",
                   mWifiScanRequestLogs.size());
   static_assert(kNumWifiRequestLogs <= INT8_MAX,
                 "kNumWifiRequestLogs must be <= INT8_MAX");
@@ -1174,8 +1182,7 @@ void WifiRequestManager::handleFreeWifiScanEvent(chreWifiScanEvent *scanEvent) {
     // received and processed by the nanoapp requesting the scan event.
     mScanEventResultCountAccumulator += scanEvent->resultCount;
     if (mScanEventResultCountAccumulator >= scanEvent->resultTotal) {
-      mScanEventResultCountAccumulator = 0;
-      mScanRequestResultsArePending = false;
+      resetScanEventResultCountAccumulator();
       cancelScanRequestTimer();
     }
 
