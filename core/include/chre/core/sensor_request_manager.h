@@ -398,9 +398,9 @@ class SensorRequestManager : public NonCopyable {
    * A reference counted container of a one-shot event.
    */
   struct RefCountedOneShotEvent {
-    RefCountedOneShotEvent(void *eventData, uint32_t refCount) {
-      this->eventData = eventData;
-      this->refCount = refCount;
+    RefCountedOneShotEvent(void *initEventData, uint32_t initRefCount) {
+      this->eventData = initEventData;
+      this->refCount = initRefCount;
     }
     void *eventData;
     uint32_t refCount;
@@ -529,6 +529,16 @@ class SensorRequestManager : public NonCopyable {
    * @param sensorHandle The handle of the sensor that has completed the flush.
    */
   void handleFlushCompleteEventSync(uint8_t errorCode, uint32_t sensorHandle);
+
+  /**
+   * Handles a one-shot sensor event. See handleSensorDataEvent which may be
+   * called from any thread. This method is intended to be invoked on the CHRE
+   * event loop thread.
+   *
+   * @param sensorHandle The handle of the sensor that has generated the event.
+   * @param event The event data.
+   */
+  void handleOneShotSensorEventSync(uint32_t sensorHandle, void *event);
 
   /**
    * Cancels all pending flush requests for a given sensor and nanoapp.

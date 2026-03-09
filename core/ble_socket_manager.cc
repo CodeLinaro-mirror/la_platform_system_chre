@@ -141,7 +141,6 @@ int32_t BleSocketManager::sendBleSocketPacket(
   PlatformBtSocket *btSocket = findPlatformBtSocket(socketId);
   if (btSocket == nullptr) {
     LOGE("BT socketId %" PRIu64 " not found", socketId);
-    freeCallback(const_cast<void *>(data), length);
     return CHRE_BLE_SOCKET_SEND_STATUS_FAILURE;
   }
   return btSocket->sendSocketPacket(data, length, freeCallback);
@@ -194,7 +193,7 @@ void BleSocketManager::handlePlatformSocketEventSync(uint64_t socketId,
                                                      SocketEvent event) {
   PlatformBtSocket *btSocket = findPlatformBtSocket(socketId);
   if (btSocket == nullptr) {
-    LOGW("Received event %" PRIu32
+    LOGW("Received event %" PRIu8
          " for disconnected/unknown BT socketId %" PRIu64,
          event, socketId);
     return;

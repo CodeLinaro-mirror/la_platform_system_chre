@@ -39,7 +39,7 @@ enum class SystemCallbackType : uint16_t {
   HandleUnloadNanoapp,
   GnssSessionStatusChange,
   SensorStatusUpdate,
-  PerformDebugDump,
+  PerformFullDebugDump,
   TimerPoolTick,
   AudioHandleDataEvent,
   WifiHandleRangingEvent,
@@ -88,6 +88,9 @@ enum class SystemCallbackType : uint16_t {
   BleSocketFreePacketEvent,
   BleSocketPacketEvent,
   BleSocketClosed,
+  SensorOneShotEvent,
+  NanoappSendEventFreeCallback,
+  PerformEventLoopAndNanoappDebugDump,
 };
 
 //! Deferred/delayed callbacks use the event subsystem but are invariably sent

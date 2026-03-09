@@ -21,6 +21,7 @@
 #include "chre/core/ble_request_manager.h"
 #include "chre/core/ble_socket_manager.h"
 #include "chre/core/chre_message_hub_manager.h"
+#include "chre/core/data_flow_manager.h"
 #include "chre/core/debug_dump_manager.h"
 #include "chre/core/event_loop.h"
 #include "chre/core/gnss_manager.h"
@@ -65,6 +66,7 @@ class WifiRequestManager;
 class WwanRequestManager;
 class ChreMessageHubManager;
 class HostMessageHubManager;
+class DataFlowManager;
 
 /**
  * A class that keeps track of all event loops in the system. This class
@@ -99,7 +101,8 @@ class EventLoopManager : public NonCopyable {
                    WifiRequestManager *wifiRequestManager,
                    WwanRequestManager *wwanRequestManager,
                    ChreMessageHubManager *chreMessageHubManager,
-                   HostMessageHubManager *hostMessageHubManager)
+                   HostMessageHubManager *hostMessageHubManager,
+                   DataFlowManager *dataFlowManager)
       : mEventLoops(checkEventLoops(eventLoops)),
         mBleSocketManager(bleSocketManager),
         mGnssManager(gnssManager),
@@ -107,7 +110,8 @@ class EventLoopManager : public NonCopyable {
         mWifiRequestManager(wifiRequestManager),
         mWwanRequestManager(wwanRequestManager),
         mChreMessageHubManager(chreMessageHubManager),
-        mHostMessageHubManager(hostMessageHubManager) {
+        mHostMessageHubManager(hostMessageHubManager),
+        mDataFlowManager(dataFlowManager) {
 #ifdef CHRE_BLE_SOCKET_SUPPORT_ENABLED
     CHRE_ASSERT(mBleSocketManager != nullptr);
 #endif  // CHRE_BLE_SOCKET_SUPPORT_ENABLED
@@ -124,6 +128,9 @@ class EventLoopManager : public NonCopyable {
     CHRE_ASSERT(mChreMessageHubManager != nullptr);
     CHRE_ASSERT(mHostMessageHubManager != nullptr);
 #endif  // CHRE_MESSAGE_ROUTER_SUPPORT_ENABLED
+#ifdef CHRE_DATA_FLOW_SUPPORT_ENABLED
+    CHRE_ASSERT(mDataFlowManager != nullptr);
+#endif  // CHRE_DATA_FLOW_SUPPORT_ENABLED
   }
 
   /**
@@ -386,6 +393,11 @@ class EventLoopManager : public NonCopyable {
   }
 
   /**
+   * @return true if there is an event pending to be processed.
+   */
+  bool isEventPending();
+
+  /**
    * Schedules a CHRE system callback to be invoked at some point in the future
    * after a specified amount of time, in the context of the "main" CHRE
    * EventLoop.
@@ -477,6 +489,24 @@ class EventLoopManager : public NonCopyable {
    */
   EventLoop &getEventLoop() {
     return mEventLoops[0];
+  }
+
+  /**
+   * Returns the "next" event loop after the provided event loop based on the
+   * EventLoopManager's internal storage of event loops. This can be useful if
+   * the user wishes to operate for each event loop in a round-robin way given
+   * the default event loop as a starting point.
+   *
+   * @param current The current event loop.
+   * @return The "next" event loop in the internal event loop list.
+   */
+  EventLoop *getNextEventLoop(EventLoop *current) {
+    for (size_t i = 0; i < mEventLoops.size(); ++i) {
+      if (&mEventLoops[i] == current && i < mEventLoops.size() - 1) {
+        return &mEventLoops[i + 1];
+      }
+    }
+    return nullptr;
   }
 
   /**
@@ -573,6 +603,10 @@ class EventLoopManager : public NonCopyable {
     return *mHostMessageHubManager;
   }
 
+  DataFlowManager &getDataFlowManager() {
+    return *mDataFlowManager;
+  }
+
   /**
    * @return The global timer pool.
    */
@@ -624,6 +658,44 @@ class EventLoopManager : public NonCopyable {
   MultiThreadingApiMutex *getGlobalApiMutex() {
     return &mGlobalApiMutex;
   }
+
+  /**
+   * @return The BLE capabilities. This function must be called with the global
+   * API mutex locked.
+   */
+  uint32_t getBleCapabilitiesLocked();
+
+  /**
+Same as chreBleGetFilterCapabilities, but must be called with the global API
+   * mutex locked.
+   *
+   * @return The BLE filter capabilities.
+   */
+  uint32_t getBleFilterCapabilitiesLocked();
+
+  /**
+   * Same as chreWifiGetCapabilities, but must be called with the global API
+   * mutex locked.
+   *
+   * @return The WiFi capabilities.
+   */
+  uint32_t getWifiCapabilitiesLocked();
+
+  /**
+   * Same as chreGnssGetCapabilities, but must be called with the global API
+   * mutex locked.
+   *
+   * @return The GNSS capabilities.
+   */
+  uint32_t getGnssCapabilitiesLocked();
+
+  /**
+   * Same as chreWwanGetCapabilities, but must be called with the global API
+   * mutex locked.
+   *
+   * @return The WWAN capabilities.
+   */
+  uint32_t getWwanCapabilitiesLocked();
 
  private:
   /**
@@ -739,6 +811,9 @@ class EventLoopManager : public NonCopyable {
 
   //! The HostMessageHubManager handling communication with host message hubs.
   HostMessageHubManager *mHostMessageHubManager = nullptr;
+
+  //! The DataFlowManager handling data flow support.
+  DataFlowManager *mDataFlowManager = nullptr;
 
   //! A global mutex used to synchronize concurrent CHRE API calls across
   //! potentially multiple threads, or no-op if multi-threading is not enabled.

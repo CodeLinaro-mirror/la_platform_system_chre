@@ -59,14 +59,15 @@ EventLoop *EventLoopManager::getEventLoopByAppId(uint64_t appId) {
 
 EventLoop *EventLoopManager::getEventLoopByInstanceId(
     uint16_t nanoappInstanceId) {
-  for (auto &eventLoop : mEventLoops) {
-    Nanoapp *nanoapp = eventLoop.findNanoappByInstanceId(nanoappInstanceId);
-    if (nanoapp != nullptr) {
-      return &eventLoop;
-    }
+  NanoappInstanceId nanoappInstanceIdStruct;
+  nanoappInstanceIdStruct.instanceIdAndEventLoopIndex = nanoappInstanceId;
+  if (nanoappInstanceIdStruct.eventLoopIndex < mEventLoops.size()) {
+    return &mEventLoops[nanoappInstanceIdStruct.eventLoopIndex];
+  } else {
+    LOGE("Invalid event loop index %" PRIu16 " for instanceId 0x%" PRIx16,
+         nanoappInstanceIdStruct.eventLoopIndex, nanoappInstanceId);
+    return nullptr;
   }
-
-  return nullptr;
 }
 
 uint16_t EventLoopManager::getNextInstanceId() {
@@ -168,6 +169,10 @@ bool EventLoopManager::postEvent(uint16_t eventType, void *eventData,
   return true;
 }
 
+bool EventLoopManager::isEventPending() {
+  return !mEventPool.empty();
+}
+
 void EventLoopManager::lateInit() {
 #ifdef CHRE_SENSORS_SUPPORT_ENABLED
   mSensorRequestManager.init();
@@ -196,6 +201,10 @@ void EventLoopManager::lateInit() {
 #ifdef CHRE_MESSAGE_ROUTER_SUPPORT_ENABLED
   mChreMessageHubManager->init();
 #endif  // CHRE_MESSAGE_ROUTER_SUPPORT_ENABLED
+
+#ifdef CHRE_DATA_FLOW_SUPPORT_ENABLED
+  mDataFlowManager->init();
+#endif  // CHRE_DATA_FLOW_SUPPORT_ENABLED
 }
 
 bool EventLoopManager::postEventToLoop(EventLoop &loop, Event *event,
@@ -205,6 +214,46 @@ bool EventLoopManager::postEventToLoop(EventLoop &loop, Event *event,
     event->decrementRefCount();
   }
   return eventPosted;
+}
+
+uint32_t EventLoopManager::getBleCapabilitiesLocked() {
+#ifdef CHRE_BLE_SUPPORT_ENABLED
+  return getBleRequestManager().getCapabilities();
+#else
+  return CHRE_BLE_CAPABILITIES_NONE;
+#endif  // CHRE_BLE_SUPPORT_ENABLED
+}
+
+uint32_t EventLoopManager::getBleFilterCapabilitiesLocked() {
+#ifdef CHRE_BLE_SUPPORT_ENABLED
+  return getBleRequestManager().getFilterCapabilities();
+#else
+  return CHRE_BLE_FILTER_CAPABILITIES_NONE;
+#endif  // CHRE_BLE_SUPPORT_ENABLED
+}
+
+uint32_t EventLoopManager::getWifiCapabilitiesLocked() {
+#ifdef CHRE_WIFI_SUPPORT_ENABLED
+  return getWifiRequestManager().getCapabilities();
+#else
+  return CHRE_WIFI_CAPABILITIES_NONE;
+#endif  // CHRE_WIFI_SUPPORT_ENABLED
+}
+
+uint32_t EventLoopManager::getGnssCapabilitiesLocked() {
+#ifdef CHRE_GNSS_SUPPORT_ENABLED
+  return getGnssManager().getCapabilities();
+#else
+  return CHRE_GNSS_CAPABILITIES_NONE;
+#endif  // CHRE_GNSS_SUPPORT_ENABLED
+}
+
+uint32_t EventLoopManager::getWwanCapabilitiesLocked() {
+#ifdef CHRE_WWAN_SUPPORT_ENABLED
+  return getWwanRequestManager().getCapabilities();
+#else
+  return CHRE_WWAN_CAPABILITIES_NONE;
+#endif  // CHRE_WWAN_SUPPORT_ENABLED
 }
 
 // Explicitly instantiate the EventLoopManagerSingleton to reduce codesize.
