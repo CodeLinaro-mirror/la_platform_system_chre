@@ -28,6 +28,17 @@ namespace chre {
 
 void DramVoteClient::voteDramAccess(bool enabled) {
   LockGuard<Mutex> lock(mMutex);
+  voteDramAccessLocked(enabled);
+}
+
+void DramVoteClient::voteDramAccess(bool (*condition)(), bool enabled) {
+  LockGuard<Mutex> lock(mMutex);
+  if (condition()) {
+    voteDramAccessLocked(enabled);
+  }
+}
+
+void DramVoteClient::voteDramAccessLocked(bool enabled) {
   mLastDramRequest = enabled;
 
   bool needDram = (enabled || mDramVoteCount > 0);
@@ -97,8 +108,7 @@ Milliseconds DramVoteClient::checkDramDuration() {
   if (duration > kMaxDramDuration) {
     if (EventLoopManagerSingleton::isInitialized() &&
         !EventLoopManagerSingleton::get()
-             ->getEventLoop()
-             .getPowerControlManager()
+             ->getPowerControlManager()
              .hostIsAwake()) {
       // AP is asleep
       FATAL_ERROR("Forced into DRAM for %" PRIu64 " msec",

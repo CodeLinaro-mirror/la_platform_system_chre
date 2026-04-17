@@ -34,6 +34,7 @@ pw_add_library(chre.core STATIC
     include/chre/core/host_endpoint_manager.h
     include/chre/core/ble_l2cap_coc_socket_data.h
     include/chre/core/ble_socket_manager.h
+    include/chre/core/bt_socket_data.h
   PUBLIC_INCLUDES
     include
   PUBLIC_DEPS
@@ -48,6 +49,7 @@ pw_add_library(chre.core STATIC
     chre.platform.platform_audio
     chre.platform.platform_ble
     chre.platform.platform_debug_dump_manager
+    chre.platform.platform_event_loop
     chre.platform.platform_gnss
     chre.platform.platform_nanoapp
     chre.platform.platform_sensor

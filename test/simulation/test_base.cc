@@ -63,9 +63,10 @@ void TestBase::SetUpBase(pw::span<EventLoop> eventLoops) {
       pw::bind_member<&MockBtOffload::sendToHost>(&mMockBtOffload),
       pw::bind_member<&MockBtOffload::sendToController>(&mMockBtOffload),
       /*le_acl_credits_to_reserve=*/2,
-      /*br_edr_acl_credits_to_reserve=*/0);
+      /*br_edr_acl_credits_to_reserve=*/2, &mPwAllocator);
+  mRfcommProxyHost.emplace(mProxyHost.value(), mPwAllocator);
 
-  initBleSocketManager(mProxyHost.value());
+  initBleSocketManager(mProxyHost.value(), mRfcommProxyHost.value());
   chre::initCommon(eventLoops);
   EventLoopManagerSingleton::get()->lateInit();
 
@@ -209,23 +210,6 @@ TEST_F(SingleThreadTestBase, PostEventWithNullEventIsHandledGracefully) {
   EXPECT_FALSE(success);
 }
 
-void SingleThreadTestBase::SetUp() {
-  mEventLoop.emplace();
-  pw::span<EventLoop> span(&mEventLoop.value(), 1);
-  TestBase::SetUpBase(span);
-
-  mChreThread = std::thread([]() {
-    registerThreadContext(&EventLoopManagerSingleton::get()->getEventLoop());
-    EventLoopManagerSingleton::get()->getEventLoop().run();
-  });
-}
-
-void SingleThreadTestBase::TearDown() {
-  EventLoopManagerSingleton::get()->getEventLoop().stop();
-  mChreThread.join();
-  TestBase::TearDown();
-}
-
 template <size_t kNumEventLoops>
 void MultiThreadTestBaseT<kNumEventLoops>::SetUp() {
   mEventLoops.emplace();
@@ -250,6 +234,20 @@ void MultiThreadTestBaseT<kNumEventLoops>::TearDown() {
     chreThread.join();
   }
   TestBase::TearDown();
+}
+
+template <size_t kNumEventLoops>
+void MultiThreadTestBaseT<kNumEventLoops>::printEventLoopInfo() {
+  LOGD("MultiThreadTestBase::printEventLoopInfo:");
+  for (size_t i = 0; i < kNumEventLoops; ++i) {
+    const char *priorityType = "";
+    if (i == 0) {
+      priorityType = " (Normal)";
+    } else if (i == 1) {
+      priorityType = " (Foreground)";
+    }
+    LOGD("  EventLoop[%zu]%s: %p", i, priorityType, getEventLoop(i));
+  }
 }
 
 TEST_F(MultiThreadTestBase, CanLoadAndStartMultiThreadNanoapp) {

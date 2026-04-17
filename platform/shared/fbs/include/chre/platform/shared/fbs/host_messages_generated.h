@@ -4478,7 +4478,8 @@ struct EndpointInfo FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
     VT_NAME = 8,
     VT_VERSION = 10,
     VT_REQUIRED_PERMISSIONS = 12,
-    VT_SERVICES = 14
+    VT_SERVICES = 14,
+    VT_TAG = 16
   };
   const chre::fbs::EndpointId *id() const {
     return GetPointer<const chre::fbs::EndpointId *>(VT_ID);
@@ -4486,7 +4487,7 @@ struct EndpointInfo FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
   chre::fbs::EndpointType type() const {
     return static_cast<chre::fbs::EndpointType>(GetField<uint8_t>(VT_TYPE, 0));
   }
-  /// Endpoing name. Nominally a UTF-8 string, but note that we're not using
+  /// Endpoint name. Nominally a UTF-8 string, but note that we're not using
   /// the built-in "string" data type from FlatBuffers here, because the
   /// generated C++ uses std::string which is not well-supported in CHRE.
   const flatbuffers::Vector<int8_t> *name() const {
@@ -4502,18 +4503,21 @@ struct EndpointInfo FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
   const flatbuffers::Vector<flatbuffers::Offset<chre::fbs::Service>> *services() const {
     return GetPointer<const flatbuffers::Vector<flatbuffers::Offset<chre::fbs::Service>> *>(VT_SERVICES);
   }
+  /// The tag associated with this endpoint.
+  const flatbuffers::Vector<int8_t> *tag() const {
+    return GetPointer<const flatbuffers::Vector<int8_t> *>(VT_TAG);
+  }
   bool Verify(flatbuffers::Verifier &verifier) const {
-    return VerifyTableStart(verifier) &&
-           VerifyOffset(verifier, VT_ID) &&
+    return VerifyTableStart(verifier) && VerifyOffset(verifier, VT_ID) &&
            verifier.VerifyTable(id()) &&
            VerifyField<uint8_t>(verifier, VT_TYPE) &&
-           VerifyOffset(verifier, VT_NAME) &&
-           verifier.VerifyVector(name()) &&
+           VerifyOffset(verifier, VT_NAME) && verifier.VerifyVector(name()) &&
            VerifyField<uint32_t>(verifier, VT_VERSION) &&
            VerifyField<uint32_t>(verifier, VT_REQUIRED_PERMISSIONS) &&
            VerifyOffset(verifier, VT_SERVICES) &&
            verifier.VerifyVector(services()) &&
            verifier.VerifyVectorOfTables(services()) &&
+           VerifyOffset(verifier, VT_TAG) && verifier.VerifyVector(tag()) &&
            verifier.EndTable();
   }
 };
@@ -4540,6 +4544,9 @@ struct EndpointInfoBuilder {
   void add_services(flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<chre::fbs::Service>>> services) {
     fbb_.AddOffset(EndpointInfo::VT_SERVICES, services);
   }
+  void add_tag(flatbuffers::Offset<flatbuffers::Vector<int8_t>> tag) {
+    fbb_.AddOffset(EndpointInfo::VT_TAG, tag);
+  }
   explicit EndpointInfoBuilder(flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -4557,10 +4564,13 @@ inline flatbuffers::Offset<EndpointInfo> CreateEndpointInfo(
     flatbuffers::Offset<chre::fbs::EndpointId> id = 0,
     chre::fbs::EndpointType type = chre::fbs::EndpointType::INVALID,
     flatbuffers::Offset<flatbuffers::Vector<int8_t>> name = 0,
-    uint32_t version = 0,
-    uint32_t required_permissions = 0,
-    flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<chre::fbs::Service>>> services = 0) {
+    uint32_t version = 0, uint32_t required_permissions = 0,
+    flatbuffers::Offset<
+        flatbuffers::Vector<flatbuffers::Offset<chre::fbs::Service>>>
+        services = 0,
+    flatbuffers::Offset<flatbuffers::Vector<int8_t>> tag = 0) {
   EndpointInfoBuilder builder_(_fbb);
+  builder_.add_tag(tag);
   builder_.add_services(services);
   builder_.add_required_permissions(required_permissions);
   builder_.add_version(version);
@@ -4574,20 +4584,16 @@ inline flatbuffers::Offset<EndpointInfo> CreateEndpointInfoDirect(
     flatbuffers::FlatBufferBuilder &_fbb,
     flatbuffers::Offset<chre::fbs::EndpointId> id = 0,
     chre::fbs::EndpointType type = chre::fbs::EndpointType::INVALID,
-    const std::vector<int8_t> *name = nullptr,
-    uint32_t version = 0,
+    const std::vector<int8_t> *name = nullptr, uint32_t version = 0,
     uint32_t required_permissions = 0,
-    const std::vector<flatbuffers::Offset<chre::fbs::Service>> *services = nullptr) {
+    const std::vector<flatbuffers::Offset<chre::fbs::Service>> *services =
+        nullptr,
+    const std::vector<int8_t> *tag = nullptr) {
   auto name__ = name ? _fbb.CreateVector<int8_t>(*name) : 0;
   auto services__ = services ? _fbb.CreateVector<flatbuffers::Offset<chre::fbs::Service>>(*services) : 0;
-  return chre::fbs::CreateEndpointInfo(
-      _fbb,
-      id,
-      type,
-      name__,
-      version,
-      required_permissions,
-      services__);
+  auto tag__ = tag ? _fbb.CreateVector<int8_t>(*tag) : 0;
+  return chre::fbs::CreateEndpointInfo(_fbb, id, type, name__, version,
+                                       required_permissions, services__, tag__);
 }
 
 struct RegisterEndpoint FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
@@ -5608,16 +5614,12 @@ struct DataFlowAlert FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
   typedef DataFlowAlertBuilder Builder;
   enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
     VT_DATAFLOWID = 4,
-    VT_SENDERID = 6,
-    VT_RECEIVERIDS = 8
+    VT_RECEIVERIDS = 6,
+    VT_WAKING = 8
   };
   /// Id of the data flow the alert is associated with
   const chre::fbs::DataFlowId *dataFlowId() const {
     return GetPointer<const chre::fbs::DataFlowId *>(VT_DATAFLOWID);
-  }
-  /// Id of the sending endpoint
-  const chre::fbs::EndpointId *senderId() const {
-    return GetPointer<const chre::fbs::EndpointId *>(VT_SENDERID);
   }
   /// Id(s) of the receiving endpoint(s)
   const flatbuffers::Vector<flatbuffers::Offset<chre::fbs::EndpointId>> *
@@ -5625,15 +5627,19 @@ struct DataFlowAlert FLATBUFFERS_FINAL_CLASS : private flatbuffers::Table {
     return GetPointer<const flatbuffers::Vector<
         flatbuffers::Offset<chre::fbs::EndpointId>> *>(VT_RECEIVERIDS);
   }
+  /// Whether the alert should be sent in a way that wakes up the destination
+  /// core, takes wakelocks, etc.
+  bool waking() const {
+    return GetField<uint8_t>(VT_WAKING, 0) != 0;
+  }
   bool Verify(flatbuffers::Verifier &verifier) const {
     return VerifyTableStart(verifier) &&
            VerifyOffset(verifier, VT_DATAFLOWID) &&
            verifier.VerifyTable(dataFlowId()) &&
-           VerifyOffset(verifier, VT_SENDERID) &&
-           verifier.VerifyTable(senderId()) &&
            VerifyOffset(verifier, VT_RECEIVERIDS) &&
            verifier.VerifyVector(receiverIds()) &&
-           verifier.VerifyVectorOfTables(receiverIds()) && verifier.EndTable();
+           verifier.VerifyVectorOfTables(receiverIds()) &&
+           VerifyField<uint8_t>(verifier, VT_WAKING) && verifier.EndTable();
   }
 };
 
@@ -5644,14 +5650,15 @@ struct DataFlowAlertBuilder {
   void add_dataFlowId(flatbuffers::Offset<chre::fbs::DataFlowId> dataFlowId) {
     fbb_.AddOffset(DataFlowAlert::VT_DATAFLOWID, dataFlowId);
   }
-  void add_senderId(flatbuffers::Offset<chre::fbs::EndpointId> senderId) {
-    fbb_.AddOffset(DataFlowAlert::VT_SENDERID, senderId);
-  }
   void add_receiverIds(
       flatbuffers::Offset<
           flatbuffers::Vector<flatbuffers::Offset<chre::fbs::EndpointId>>>
           receiverIds) {
     fbb_.AddOffset(DataFlowAlert::VT_RECEIVERIDS, receiverIds);
+  }
+  void add_waking(bool waking) {
+    fbb_.AddElement<uint8_t>(DataFlowAlert::VT_WAKING,
+                             static_cast<uint8_t>(waking), 0);
   }
   explicit DataFlowAlertBuilder(flatbuffers::FlatBufferBuilder &_fbb)
       : fbb_(_fbb) {
@@ -5668,30 +5675,30 @@ struct DataFlowAlertBuilder {
 inline flatbuffers::Offset<DataFlowAlert> CreateDataFlowAlert(
     flatbuffers::FlatBufferBuilder &_fbb,
     flatbuffers::Offset<chre::fbs::DataFlowId> dataFlowId = 0,
-    flatbuffers::Offset<chre::fbs::EndpointId> senderId = 0,
     flatbuffers::Offset<
         flatbuffers::Vector<flatbuffers::Offset<chre::fbs::EndpointId>>>
-        receiverIds = 0) {
+        receiverIds = 0,
+    bool waking = false) {
   DataFlowAlertBuilder builder_(_fbb);
   builder_.add_receiverIds(receiverIds);
-  builder_.add_senderId(senderId);
   builder_.add_dataFlowId(dataFlowId);
+  builder_.add_waking(waking);
   return builder_.Finish();
 }
 
 inline flatbuffers::Offset<DataFlowAlert> CreateDataFlowAlertDirect(
     flatbuffers::FlatBufferBuilder &_fbb,
     flatbuffers::Offset<chre::fbs::DataFlowId> dataFlowId = 0,
-    flatbuffers::Offset<chre::fbs::EndpointId> senderId = 0,
     const std::vector<flatbuffers::Offset<chre::fbs::EndpointId>> *receiverIds =
-        nullptr) {
+        nullptr,
+    bool waking = false) {
   auto receiverIds__ =
       receiverIds
           ? _fbb.CreateVector<flatbuffers::Offset<chre::fbs::EndpointId>>(
                 *receiverIds)
           : 0;
-  return chre::fbs::CreateDataFlowAlert(_fbb, dataFlowId, senderId,
-                                        receiverIds__);
+  return chre::fbs::CreateDataFlowAlert(_fbb, dataFlowId, receiverIds__,
+                                        waking);
 }
 
 /// The top-level container that encapsulates all possible messages. Note that

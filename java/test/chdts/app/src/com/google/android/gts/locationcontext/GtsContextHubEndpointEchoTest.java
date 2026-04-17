@@ -16,9 +16,12 @@
 package com.google.android.gts.locationcontext;
 
 import android.chre.flags.Flags;
+import android.os.Build;
 import android.platform.test.annotations.RequiresFlagsEnabled;
 import android.platform.test.flag.junit.CheckFlagsRule;
 import android.platform.test.flag.junit.DeviceFlagsValueProvider;
+
+import androidx.test.filters.SdkSuppress;
 
 import com.android.compatibility.common.util.GmsTest;
 
@@ -133,6 +136,7 @@ public class GtsContextHubEndpointEchoTest extends GtsContextHubServiceTestBase 
 
     @Test
     @GmsTest(requirement = "GMS-6.17-001")
+    @SdkSuppress(minSdkVersion = Build.VERSION_CODES.CINNAMON_BUN, codeName = "CinnamonBun")
     @RequiresFlagsEnabled(Flags.FLAG_GET_HUBS_API)
     public void testGetHubs() throws Exception {
         mExecutor.testGetHubs();

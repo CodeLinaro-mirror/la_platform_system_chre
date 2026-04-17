@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -41,7 +40,7 @@ namespace android::contexthub::data_flow {
 
 // This feature requires lock-free 32-bit atomic load/store operations to work
 // across core clusters.
-static_assert(chre::AtomicUint32Ref::is_always_lock_free());
+static_assert(::chre::AtomicUint32Ref::is_always_lock_free());
 
 // Forward declarations.
 class ConsumerManager;
@@ -68,8 +67,6 @@ using VariableDataBlockHeader = ::aidl::android::hardware::contexthub::
     SharedDataRegion::DataFlowVariableSizeBlockHeader;
 using VariableElementHeader = ::aidl::android::hardware::contexthub::
     SharedDataRegion::DataFlowVariableSizeElementHeader;
-using Version =
-    ::aidl::android::hardware::contexthub::SharedDataRegion::Version;
 using SourceFlags = ::aidl::android::hardware::contexthub::SharedDataRegion::
     DataFlowSinkMetadata::SourceFlags;
 using SinkFlags = ::aidl::android::hardware::contexthub::SharedDataRegion::
@@ -85,24 +82,16 @@ constexpr size_t kMaxIdSize = 16;
 /**
  * Endpoint id for remote notifications or local callback.
  *
- * This overloads SharedDataRegion::EndpointIdFixedSize for the purposes of
- * local queues or remote queues using a different id format. Its size must be
- * the same.
+ * This overloads SharedDataRegion::EndpointIdFixedSize (remoteId.aidlId) for
+ * the purposes of local queues or remote queues using a different id format.
+ * Its size must be the same.
  */
-union alignas(8) IdOrNotifyFn {
+union IdOrNotifyFn {
   LocalNotifyArgs localNotify;
-  union {
-    // Specialized id definition for use with ContextHub data flows.
-    struct {
-      uint64_t hubId;
-      uint64_t endpointId;
-    } endpointId;
-    std::array<std::byte, kMaxIdSize> remoteId;
-  };
-} __attribute__((packed));
-static_assert(sizeof(IdOrNotifyFn) ==
-              sizeof(::aidl::android::hardware::contexthub::SharedDataRegion::
-                         EndpointIdFixedSize));
+  RemoteEndpointId remoteId;
+};
+static_assert(sizeof(IdOrNotifyFn) == sizeof(AidlEndpointId));
+static_assert(alignof(IdOrNotifyFn) == 8);
 
 /**
  * Flags used by the Producer to indicate exceptional state.
@@ -179,22 +168,44 @@ struct ConsumerPolicy {
 /** Node for tracking a consumer descriptor in multiple containers. */
 struct ConsumerNode : public ConsumerListNode {
   AllocatorRegion region;  // The region the descriptor was allocated from.
-  std::array<std::byte, kMaxIdSize> id;  // The consumer's id.
+  RemoteEndpointId id;     // The consumer's id.
   ConsumerDesc *desc;      // The descriptor in shared memory.
   ConsumerPolicy policy;   // The consumer's policy.
 
-  ConsumerNode(pw::ConstByteSpan _id, const AllocatorRegion &_region,
+  ConsumerNode(const RemoteEndpointId &_id, const AllocatorRegion &_region,
                ConsumerDesc *_desc, ConsumerPolicy _policy)
-      : region(_region), desc(_desc), policy(_policy) {
-    PW_ASSERT(_id.size() == kMaxIdSize);
-    std::memcpy(id.data(), _id.data(), kMaxIdSize);
-  }
+      : region(_region), id(_id), desc(_desc), policy(_policy) {}
 };
 
 /** Queue shared metadata and producer data that is not part of the ABI. */
 struct QueuePrivate {
   Queue queue;
   pw::containers::future::IntrusiveList<ConsumerNode> consumerList;
+};
+
+/**
+ * RAII wrapper for MemoryAccess.
+ */
+struct ScopedMemoryAccess {
+  MemoryAccess *mMemAccess;
+  uint8_t *mCount;
+
+  /**
+   * Enables access to memory for the lifetime of this instance.
+   *
+   * Supports nested accesses using the provided counter.
+   *
+   * @param memAccess The MemoryAccess to use for memory access.
+   * @param count A reference to the memory access count to manage nested
+   * accesses.
+   */
+  ScopedMemoryAccess(MemoryAccess *memAccess, uint8_t &count);
+
+  /** Similar to above, but does not support nested accesses. */
+  explicit ScopedMemoryAccess(MemoryAccess *memAccess);
+
+  /** Releases access to memory if this is the outermost scoped access. */
+  ~ScopedMemoryAccess();
 };
 
 /** Base class for Producers of any ElementType. */
@@ -204,11 +215,15 @@ class ProducerBase {
   ProducerBase(const ProducerBase &) = delete;
   ProducerBase &operator=(const ProducerBase &) = delete;
   ProducerBase(ProducerBase &&other) {
+    mState = State::kMovedFrom;
     *this = std::move(other);
   }
   ProducerBase &operator=(ProducerBase &&other) {
     if (&other != this) {
-      if (other.mState != State::kMovedFrom) {
+      clear();
+      if (other.mState == State::kMovedFrom) {
+        mState = State::kMovedFrom;
+      } else {
         mRegion = other.mRegion;
         mRemoteNotifyFn = std::move(other.mRemoteNotifyFn);
         mQueue = other.mQueue;
@@ -224,6 +239,7 @@ class ProducerBase {
         mAvailable = other.mAvailable;
         mCurrBlockIndex = other.mCurrBlockIndex;
         mState = other.mState;
+        mMemAccessCnt = other.mMemAccessCnt;
       }
       other.mState = State::kMovedFrom;
     }
@@ -269,7 +285,7 @@ class ProducerBase {
   size_t getMaxBlockCountTarget() const {
     // TODO(b/448384247): Support dynamic sizing.
     return mBlockCount;
-  };
+  }
 
   /**
    * Sets the desired minimum block count.
@@ -288,12 +304,12 @@ class ProducerBase {
   size_t getMinBlockCountTarget() const {
     // TODO(b/448384247): Support dynamic sizing.
     return mBlockCount;
-  };
+  }
 
   /** @return The current block count. */
   size_t getBlockCount() const {
     return mBlockCount;
-  };
+  }
 
   /**
    * Reserve up-to-count contiguous bytes for writing if there is space.
@@ -514,15 +530,13 @@ class ProducerBase {
   /**
    * Allocates a new consumer and links it to the list in shared memory.
    *
-   * @param id The id of the consumer. Expected to be exactly kMaxIdSize bytes
-   * long. This may or may not be the same as the remote id used for
-   * notifications for remote queues.
+   * @param id The id of the consumer.
    * @param region The region from which to allocate the consumer.
    * @param policy The policy to apply to the consumer.
    * @return The offset of the consumer descriptor in shared memory. Used to
    * initialize a Consumer instance.
    */
-  pw::Result<uint32_t> addConsumer(pw::ConstByteSpan id,
+  pw::Result<uint32_t> addConsumer(const RemoteEndpointId &id,
                                    const AllocatorRegion &region,
                                    ConsumerPolicy policy);
 
@@ -532,7 +546,8 @@ class ProducerBase {
    * @param id The id of the consumer previously registered with addConsumer().
    * @param policy The new policy to apply to the consumer.
    */
-  pw::Status updateConsumerPolicy(pw::ConstByteSpan id, ConsumerPolicy policy);
+  pw::Status updateConsumerPolicy(const RemoteEndpointId &id,
+                                  ConsumerPolicy policy);
 
   /**
    * Removes and deletes all consumers whose ids are matched by the predicate.
@@ -542,7 +557,7 @@ class ProducerBase {
    * @return pw::OkStatus() on success.
    */
   pw::Status pruneConsumers(
-      const pw::Function<bool(pw::ConstByteSpan id)> &match);
+      const pw::Function<bool(const RemoteEndpointId &id)> &match);
 
   /**
    * Returns the current number of consumers on the queue.
@@ -600,6 +615,9 @@ class ProducerBase {
   /** Returns pw::Status::FailedPrecondition() if the producer is not active. */
   pw::Status checkActive() const;
 
+  /** Clears the state of the producer, as if the destructor was called. */
+  void clear();
+
   // Members fixed on construction.
   AllocatorRegion mRegion;
   RemoteNotifyFn mRemoteNotifyFn;
@@ -617,6 +635,7 @@ class ProducerBase {
   size_t mAvailable = 0;
   uint32_t mCurrBlockIndex = 0;
   State mState = State::kActive;
+  uint8_t mMemAccessCnt = 0;
 };
 
 /** Base class for Consumers of any ElementType. */
@@ -648,6 +667,7 @@ class ConsumerBase {
         mBlockListEpoch = other.mBlockListEpoch;
         mCurrentFlags = other.mCurrentFlags;
         mActive = true;
+        mMemAccessCnt = other.mMemAccessCnt;
       }
       other.mActive = false;
     }
@@ -670,7 +690,10 @@ class ConsumerBase {
    * - pw::Status::DataLoss(): The Consumer has been overwritten.
    * - pw::Status::Aborted(): The Producer is gone or this instance is empty.
    */
-  pw::Status checkState();
+  pw::Status checkState() {
+    ScopedMemoryAccess memAccessScope(mMemAccess, mMemAccessCnt);
+    return checkStateInternal();
+  }
 
   /**
    * If available, returns a span over the next available contiguous bytes;
@@ -687,6 +710,7 @@ class ConsumerBase {
    * @return pw::OkStatus() on success. See checkState() for error conditions.
    */
   pw::Status release(size_t count) {
+    ScopedMemoryAccess memAccessScope(mMemAccess, mMemAccessCnt);
     PW_TRY(checkState());
     PW_TRY(releaseNoNotify(count));
     maybeNotifyOnRead();
@@ -700,6 +724,7 @@ class ConsumerBase {
    * @return pw::OkStatus() on success. See checkState() for error conditions.
    */
   pw::Status pop(pw::ByteSpan data) {
+    ScopedMemoryAccess memAccessScope(mMemAccess, mMemAccessCnt);
     PW_TRY(checkState());
     PW_TRY(popNoNotify(data));
     maybeNotifyOnRead();
@@ -770,6 +795,9 @@ class ConsumerBase {
    */
   pw::Status initialize(IdOrNotifyFn idOrNotifyFn,
                         std::optional<size_t> overwriteResetOffset);
+
+  /** Implementation of checkState(). */
+  pw::Status checkStateInternal();
 
   /**
    * release() but without notifying the Producer.
@@ -874,6 +902,7 @@ class ConsumerBase {
   uint32_t mBlockListEpoch;
   uint32_t mCurrentFlags = static_cast<uint32_t>(ProducerFlags::kNone);
   bool mActive = true;
+  uint8_t mMemAccessCnt = 0;
 };
 
 // Returns the offset of the object from base.
@@ -907,8 +936,8 @@ void ProducerBase::forAllConsumers(uint16_t excludeMask, const Fn &fn,
   for (auto node = mQueue->consumerList.begin();
        node != mQueue->consumerList.end();) {
     auto *desc = node->desc;
-    auto consumerFlags = chre::AtomicUint32Ref(desc->sinkFlags).load();
-    auto producerFlags = chre::AtomicUint32Ref(desc->sourceFlags).load();
+    auto consumerFlags = ::chre::AtomicUint32Ref(desc->sinkFlags).load();
+    auto producerFlags = ::chre::AtomicUint32Ref(desc->sourceFlags).load();
     if (static_cast<uint16_t>(consumerFlags) ==
         static_cast<uint16_t>(internal::ConsumerFlags::kFinished)) {
       eraseConsumerNode(node);  // Moves node forward.

@@ -289,7 +289,7 @@ public class ChreApiTestUtil {
 
         List<ResponseType> responses = callConcurrentUnaryRpcMethodSync(List.of(rpcClient),
                 method, request);
-        return responses == null || responses.isEmpty() ? null : responses.getFirst();
+        return responses == null || responses.isEmpty() ? null : responses.get(0);
     }
 
     /**
@@ -494,6 +494,10 @@ public class ChreApiTestUtil {
                         "ChreWwanGetCapabilities",
                         Empty.parser(),
                         ChreApiTest.Capabilities.parser()),
+                Service.unaryMethod(
+                        "ChreWifiConfigureScanMonitorAsync",
+                        ChreApiTest.ChreWifiConfigureScanMonitorAsyncInput.parser(),
+                        ChreApiTest.Status.parser()),
                 Service.serverStreamingMethod(
                         "ChreBleStartScanSync",
                         ChreApiTest.ChreBleStartScanAsyncInput.parser(),

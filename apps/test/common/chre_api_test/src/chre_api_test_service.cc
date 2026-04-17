@@ -186,19 +186,23 @@ bool ChreApiTestService::validateInputAndCallChreBleStartScanAsyncV1_9(
 
   auto genericFilters = chre::MakeUniqueArray<chreBleGenericFilter[]>(
       request.filter.genericFilters_count);
-  if (genericFilters.isNull()) {
-    LOG_OOM();
-    return false;
-  }
-  if (!validateBleScanFilters(request.filter.genericFilters,
-                              genericFilters.get(),
-                              request.filter.genericFilters_count)) {
-    return false;
+  if (request.filter.genericFilters_count != 0) {
+    if (genericFilters.isNull()) {
+      LOG_OOM();
+      return false;
+    }
+    if (!validateBleScanFilters(request.filter.genericFilters,
+                                genericFilters.get(),
+                                request.filter.genericFilters_count)) {
+      LOGE("BLE scan generic filter validation failed");
+      return false;
+    }
   }
   auto broadcasterAddressFilters =
       chre::MakeUniqueArray<chreBleBroadcasterAddressFilter[]>(
           request.filter.broadcasterAddressFilters_count);
-  if (broadcasterAddressFilters.isNull()) {
+  if (request.filter.broadcasterAddressFilters_count != 0 &&
+      broadcasterAddressFilters.isNull()) {
     LOG_OOM();
     return false;
   }

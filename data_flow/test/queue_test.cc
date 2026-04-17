@@ -14,8 +14,13 @@
  * limitations under the License.
  */
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <numeric>
 #include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -24,9 +29,11 @@
 #include "data_flow/queue.h"
 #include "data_flow/queue_defs.h"
 #include "data_flow/untyped_queue.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "pw_allocator/first_fit.h"
 #include "pw_bytes/span.h"
+#include "pw_log/log.h"
 
 namespace android::contexthub::data_flow {
 
@@ -59,10 +66,12 @@ constexpr LocalNotifyArgs kEmptyLocalNotifyArgs = {
     .fn = [](void * /*context*/) { return; }, .ctx = nullptr};
 
 RemoteNotifyFn getEmptyRemoteNotifyFn() {
-  return [](pw::ConstByteSpan /*id*/) { return; };
+  return [](const RemoteEndpointId & /*id*/) { return; };
 }
 
-std::array<std::byte, internal::kMaxIdSize> kZeroId = {std::byte(0)};
+RemoteEndpointId getId(long endpointId) {
+  return {.aidlId = {.hubId = 0, .endpointId = endpointId}};
+}
 
 class QueueTest : public ::testing::Test {
  protected:
@@ -124,7 +133,7 @@ class QueueTest : public ::testing::Test {
   }
 
   pw::Result<Consumer<int>> createLocalConsumer(
-      pw::ConstByteSpan id, LocalNotifyArgs notifyArgs,
+      const RemoteEndpointId &id, LocalNotifyArgs notifyArgs,
       ConsumerPolicyBuilder &policyBuilder) {
     PW_TRY_ASSIGN(
         uint32_t descOffset,
@@ -135,7 +144,7 @@ class QueueTest : public ::testing::Test {
   }
 
   pw::Result<VariableDataConsumer> createLocalVarDataConsumer(
-      pw::ConstByteSpan id, LocalNotifyArgs notifyArgs,
+      const RemoteEndpointId &id, LocalNotifyArgs notifyArgs,
       ConsumerPolicyBuilder &policyBuilder) {
     PW_TRY_ASSIGN(
         uint32_t descOffset,
@@ -243,9 +252,8 @@ class QueueTest : public ::testing::Test {
           &consumerArgs) {
     initLocalProducer(producerNotifyArgs);
     for (auto i = 0; i < consumerArgs.size(); ++i) {
-      auto consumerId = {std::byte(i + 1)};
       auto maybeConsumer = createLocalConsumer(
-          consumerId, consumerArgs[i].first, consumerArgs[i].second);
+          getId(i + 1), consumerArgs[i].first, consumerArgs[i].second);
       ASSERT_EQ(maybeConsumer.status(), pw::OkStatus());
       mConsumers.emplace_back(std::move(*maybeConsumer));
     }
@@ -259,9 +267,8 @@ class QueueTest : public ::testing::Test {
           &consumerArgs) {
     initLocalVarDataProducer(producerNotifyArgs);
     for (auto i = 0; i < consumerArgs.size(); ++i) {
-      auto consumerId = {std::byte(i + 1)};
       auto maybeConsumer = createLocalVarDataConsumer(
-          consumerId, consumerArgs[i].first, consumerArgs[i].second);
+          getId(i + 1), consumerArgs[i].first, consumerArgs[i].second);
       ASSERT_EQ(maybeConsumer.status(), pw::OkStatus());
       mVarDataConsumers.emplace_back(std::move(*maybeConsumer));
     }
@@ -273,11 +280,10 @@ class QueueTest : public ::testing::Test {
       RemoteNotifyFn producerNotifyFn,
       std::vector<std::pair<RemoteNotifyFn, ConsumerPolicyBuilder>>
           &consumerArgs) {
-    initRemoteProducer(
-        {.fn = std::move(producerNotifyFn), .id = {std::byte(0)}});
+    initRemoteProducer({.fn = std::move(producerNotifyFn), .id = getId(0)});
     for (auto i = 0; i < consumerArgs.size(); ++i) {
       initRemoteConsumer(
-          {.fn = std::move(consumerArgs[i].first), .id = {std::byte(i + 1)}},
+          {.fn = std::move(consumerArgs[i].first), .id = getId(i + 1)},
           consumerArgs[i].second);
     }
   }
@@ -299,8 +305,7 @@ TEST_F(QueueTest, ProducerCreateLocalAndDestroy) {
 }
 
 TEST_F(QueueTest, ProducerCreateRemoteAndDestroy) {
-  RemoteNotifyArgs args = {.fn = getEmptyRemoteNotifyFn(),
-                           .id = {std::byte(0)}};
+  RemoteNotifyArgs args = {.fn = getEmptyRemoteNotifyFn(), .id = getId(0)};
   EXPECT_EQ(createRemoteProducer(std::move(args)).status(), pw::OkStatus());
 }
 
@@ -336,7 +341,7 @@ TEST_F(QueueTest, ConsumerManagerAddConsumerSuccess) {
 
   ConsumerPolicyBuilder policyBuilder;
   pw::Result<uint32_t> result =
-      consumerManager.addConsumer(kZeroId, policyBuilder);
+      consumerManager.addConsumer(getId(0), policyBuilder);
   EXPECT_EQ(result.status(), pw::OkStatus());
   EXPECT_NE(*result, internal::kOffsetInvalid);
 
@@ -362,7 +367,7 @@ TEST_F(QueueTest, ConsumerManagerAddConsumerFailureNoMemory) {
   }
   ConsumerPolicyBuilder policyBuilder;
   pw::Result<uint32_t> result =
-      consumerManager.addConsumer(kZeroId, policyBuilder);
+      consumerManager.addConsumer(getId(0), policyBuilder);
   EXPECT_EQ(result.status(), pw::Status::ResourceExhausted());
   for (auto *tmp : tmps) {
     mAllocator.Deallocate(tmp);
@@ -403,7 +408,7 @@ TEST_F(QueueTest, ConsumerManagerAddConsumerSeparateRegionSuccess) {
       .allocator = &allocator};
   ConsumerPolicyBuilder policyBuilder;
   pw::Result<uint32_t> result =
-      consumerManager.addConsumer(kZeroId, policyBuilder, &region);
+      consumerManager.addConsumer(getId(0), policyBuilder, &region);
   EXPECT_EQ(result.status(), pw::OkStatus());
   EXPECT_NE(*result, internal::kOffsetInvalid);
 
@@ -425,14 +430,14 @@ TEST_F(QueueTest, ConsumerManagerAddConsumerSeparateRegionSuccess) {
 }
 
 TEST_F(QueueTest, ConsumerManagerPruneConsumersSuccess) {
-  initRemoteProducer({.fn = getEmptyRemoteNotifyFn(), .id = {std::byte(0)}});
-  std::array<std::byte, 16> consumerId = {std::byte(1)};
+  initRemoteProducer({.fn = getEmptyRemoteNotifyFn(), .id = getId(0)});
+  RemoteEndpointId consumerId = getId(1);
   initRemoteConsumer({.fn = getEmptyRemoteNotifyFn(), .id = consumerId},
                      ConsumerPolicyBuilder().setOverwritable());
   auto consumerManager = mProducer->getConsumerManager();
 
-  EXPECT_EQ(consumerManager.pruneConsumers([&](pw::ConstByteSpan id) {
-    return std::memcmp(id.data(), consumerId.data(), consumerId.size()) == 0;
+  EXPECT_EQ(consumerManager.pruneConsumers([&](const RemoteEndpointId &id) {
+    return id.aidlId.endpointId == consumerId.aidlId.endpointId;
   }),
             pw::OkStatus());
 
@@ -454,9 +459,9 @@ TEST_F(QueueTest, ConsumerManagerPruneConsumersSuccessMultiple) {
   auto consumerManager = mProducer->getConsumerManager();
 
   // Prune the consumers with id 1 and 3.
-  std::array<std::byte, 16> consumerId = {std::byte(2)};
-  EXPECT_EQ(consumerManager.pruneConsumers([&](pw::ConstByteSpan id) {
-    return std::memcmp(id.data(), consumerId.data(), consumerId.size()) != 0;
+  RemoteEndpointId consumerId2{.aidlId = {.hubId = 0, .endpointId = 2}};
+  EXPECT_EQ(consumerManager.pruneConsumers([&](const RemoteEndpointId &id) {
+    return id.aidlId.endpointId == 1 || id.aidlId.endpointId == 3;
   }),
             pw::OkStatus());
 
@@ -466,7 +471,8 @@ TEST_F(QueueTest, ConsumerManagerPruneConsumersSuccessMultiple) {
       .forAllConsumers(
           /*excludeMask=*/0, [&](internal::ConsumerNode &node, uint32_t) {
             consumerCount++;
-            foundConsumer2 = node.id == consumerId;
+            foundConsumer2 =
+                node.id.aidlId.endpointId == consumerId2.aidlId.endpointId;
           });
   EXPECT_EQ(consumerCount, 1);
   EXPECT_TRUE(foundConsumer2);
@@ -478,7 +484,7 @@ TEST_F(QueueTest, ConsumerManagerForAllConsumersExcludeMask) {
 
   ConsumerPolicyBuilder policyBuilder;
   pw::Result<uint32_t> result =
-      consumerManager.addConsumer(kZeroId, policyBuilder);
+      consumerManager.addConsumer(getId(0), policyBuilder);
   ASSERT_EQ(result.status(), pw::OkStatus());
 
   int consumerCount = 0;
@@ -497,7 +503,7 @@ TEST_F(QueueTest, ConsumerCreateLocalAndDestroy) {
   initLocalProducer(kEmptyLocalNotifyArgs);
 
   ConsumerPolicyBuilder policyBuilder;
-  EXPECT_EQ(createLocalConsumer(kZeroId, kEmptyLocalNotifyArgs, policyBuilder)
+  EXPECT_EQ(createLocalConsumer(getId(0), kEmptyLocalNotifyArgs, policyBuilder)
                 .status(),
             pw::OkStatus());
 }
@@ -507,12 +513,11 @@ TEST_F(QueueTest, ConsumerCreateRemoteAndDestroy) {
   // consumers and cleans up the consumer descriptor. This also tests that
   // ConsumerManager::forAllConsumers() cleans up gracefully removed Consumers
   // as expected.
-  RemoteNotifyArgs args = {.fn = getEmptyRemoteNotifyFn(),
-                           .id = {std::byte(0)}};
+  RemoteNotifyArgs args = {.fn = getEmptyRemoteNotifyFn(), .id = getId(0)};
   initRemoteProducer(std::move(args));
 
   ConsumerPolicyBuilder policyBuilder;
-  args = {.fn = getEmptyRemoteNotifyFn(), .id = {std::byte(1)}};
+  args = {.fn = getEmptyRemoteNotifyFn(), .id = getId(1)};
   EXPECT_EQ(createRemoteConsumer(std::move(args), policyBuilder).status(),
             pw::OkStatus());
 }
@@ -597,9 +602,8 @@ TEST_F(QueueTest, PushBlockedOverwritableConsumer) {
 TEST_F(QueueTest, PushBlockedNonOverwritableConsumerDelayedInit) {
   initLocalProducer(kEmptyLocalNotifyArgs);
 
-  std::array<std::byte, 16> id = {std::byte(1)};
   auto descOffsetResult = mProducer->getConsumerManager().addConsumer(
-      id, ConsumerPolicyBuilder().setNonOverwritable());
+      getId(1), ConsumerPolicyBuilder().setNonOverwritable());
   ASSERT_EQ(descOffsetResult.status(), pw::OkStatus());
 
   // Fill the queue to the point of blocking the producer. Pushing a single
@@ -629,9 +633,8 @@ TEST_F(QueueTest, PushBlockedNonOverwritableConsumerDelayedInit) {
 TEST_F(QueueTest, PushBlockedOverwritableConsumerDelayedInit) {
   initLocalProducer(kEmptyLocalNotifyArgs);
 
-  std::array<std::byte, 16> id = {std::byte(1)};
   auto descOffsetResult = mProducer->getConsumerManager().addConsumer(
-      id, ConsumerPolicyBuilder().setOverwritable());
+      getId(1), ConsumerPolicyBuilder().setOverwritable());
   ASSERT_EQ(descOffsetResult.status(), pw::OkStatus());
 
   // Fill the queue to the point of overwriting the consumer. Pushing a single
@@ -660,8 +663,6 @@ TEST_F(QueueTest, ConsumerChangeOverwritePolicy) {
   std::vector<std::pair<LocalNotifyArgs, ConsumerPolicyBuilder>> consumerArgs =
       {{kEmptyLocalNotifyArgs, ConsumerPolicyBuilder().setNonOverwritable()}};
   initLocalEndpoints(kEmptyLocalNotifyArgs, consumerArgs);
-  // Test consumer ids start at 1.
-  std::array<std::byte, 1> id = {std::byte(1)};
 
   // Fill the queue to the point of overwriting the consumer. Pushing a single
   // element should succeed, overwriting the consumer. Since the consumer is
@@ -672,7 +673,7 @@ TEST_F(QueueTest, ConsumerChangeOverwritePolicy) {
   EXPECT_RESULT_EQ(mConsumers[0].size(), mProducer->capacity());
   EXPECT_EQ(mProducer->push(1), pw::Status::Unavailable());
   EXPECT_EQ(mProducer->getConsumerManager().updateConsumerPolicy(
-                id, ConsumerPolicyBuilder().setOverwritable()),
+                getId(1), ConsumerPolicyBuilder().setOverwritable()),
             pw::OkStatus());
   EXPECT_EQ(mProducer->push(1), pw::OkStatus());
   EXPECT_EQ(mConsumers[0].checkState(), pw::Status::DataLoss());
@@ -682,7 +683,7 @@ TEST_F(QueueTest, ConsumerChangeOverwritePolicyNotFound) {
   initLocalProducer(kEmptyLocalNotifyArgs);
   auto consumerManager = mProducer->getConsumerManager();
   EXPECT_EQ(consumerManager.updateConsumerPolicy(
-                kZeroId, ConsumerPolicyBuilder().setOverwritable()),
+                getId(0), ConsumerPolicyBuilder().setOverwritable()),
             pw::Status::NotFound());
 }
 
@@ -691,7 +692,7 @@ TEST_F(QueueTest, NewConsumerSyncsToProducer) {
   initLocalEndpoints(kEmptyLocalNotifyArgs, consumerArgs);
   EXPECT_EQ(mProducer->push(1), pw::OkStatus());
   auto consumer =
-      createLocalConsumer(kZeroId, kEmptyLocalNotifyArgs,
+      createLocalConsumer(getId(0), kEmptyLocalNotifyArgs,
                           ConsumerPolicyBuilder().setNonOverwritable());
   ASSERT_EQ(consumer.status(), pw::OkStatus());
   EXPECT_EQ(mProducer->size(), 0);
@@ -1252,7 +1253,7 @@ TEST_F(QueueTest, UntypedProducerAndTypedConsumer) {
 
   pw::Result<uint32_t> descOffsetResult =
       mUntypedProducer->getConsumerManager().addConsumer(
-          kZeroId, ConsumerPolicyBuilder().setNonOverwritable());
+          getId(0), ConsumerPolicyBuilder().setNonOverwritable());
   ASSERT_EQ(descOffsetResult.status(), pw::OkStatus());
 
   auto maybeConsumer = Consumer<int>::createLocal(
@@ -1275,7 +1276,7 @@ TEST_F(QueueTest, TypedProducerAndUntypedConsumer) {
 
   pw::Result<uint32_t> descOffsetResult =
       mProducer->getConsumerManager().addConsumer(
-          kZeroId, ConsumerPolicyBuilder().setNonOverwritable());
+          getId(0), ConsumerPolicyBuilder().setNonOverwritable());
   ASSERT_EQ(descOffsetResult.status(), pw::OkStatus());
 
   auto maybeConsumer = UntypedConsumer::createLocal(
@@ -1307,7 +1308,7 @@ TEST_F(QueueTest, UntypedProducerAndUntypedConsumer) {
 
   pw::Result<uint32_t> descOffsetResult =
       mUntypedProducer->getConsumerManager().addConsumer(
-          kZeroId, ConsumerPolicyBuilder().setNonOverwritable());
+          getId(0), ConsumerPolicyBuilder().setNonOverwritable());
   ASSERT_EQ(descOffsetResult.status(), pw::OkStatus());
 
   auto maybeConsumer = UntypedConsumer::createLocal(
@@ -1335,7 +1336,9 @@ TEST_F(QueueTest, UntypedProducerAndUntypedConsumer) {
 
 TEST_F(QueueTest, RemoteNotificationNever) {
   static int notificationCount = 0;
-  RemoteNotifyFn notifyFn = [](pw::ConstByteSpan) { notificationCount++; };
+  RemoteNotifyFn notifyFn = [](const RemoteEndpointId &) {
+    notificationCount++;
+  };
   std::vector<std::pair<RemoteNotifyFn, ConsumerPolicyBuilder>> consumerArgs;
   consumerArgs.emplace_back(
       getEmptyRemoteNotifyFn(),
@@ -1348,7 +1351,9 @@ TEST_F(QueueTest, RemoteNotificationNever) {
 
 TEST_F(QueueTest, RemoteNotificationStreaming) {
   static int notificationCount = 0;
-  RemoteNotifyFn notifyFn = [](pw::ConstByteSpan) { notificationCount++; };
+  RemoteNotifyFn notifyFn = [](const RemoteEndpointId &) {
+    notificationCount++;
+  };
   std::vector<std::pair<RemoteNotifyFn, ConsumerPolicyBuilder>> consumerArgs;
   consumerArgs.emplace_back(
       getEmptyRemoteNotifyFn(),
@@ -1363,7 +1368,9 @@ TEST_F(QueueTest, RemoteNotificationStreaming) {
 
 TEST_F(QueueTest, RemoteNotificationHighWaterMark) {
   static int notificationCount = 0;
-  RemoteNotifyFn notifyFn = [](pw::ConstByteSpan) { notificationCount++; };
+  RemoteNotifyFn notifyFn = [](const RemoteEndpointId &) {
+    notificationCount++;
+  };
   constexpr size_t kHighWatermark = 4;
   std::vector<std::pair<RemoteNotifyFn, ConsumerPolicyBuilder>> consumerArgs;
   consumerArgs.emplace_back(
@@ -1399,12 +1406,12 @@ TEST_F(QueueTest, RemoteNotificationHighWaterMark) {
 
 TEST_F(QueueTest, CreateRemoteConsumerForFixedSizeQueue) {
   RemoteNotifyArgs producerArgs = {.fn = getEmptyRemoteNotifyFn(),
-                                   .id = {std::byte(0)}};
+                                   .id = getId(0)};
   initRemoteProducer(std::move(producerArgs));
 
   ConsumerPolicyBuilder policyBuilder;
   RemoteNotifyArgs consumerArgs = {.fn = getEmptyRemoteNotifyFn(),
-                                   .id = {std::byte(1)}};
+                                   .id = getId(1)};
   auto consumer =
       createHostUntypedConsumer(std::move(consumerArgs), policyBuilder);
   ASSERT_EQ(consumer.status(), pw::OkStatus());
@@ -1414,12 +1421,12 @@ TEST_F(QueueTest, CreateRemoteConsumerForFixedSizeQueue) {
 
 TEST_F(QueueTest, CreateRemoteConsumerForVariableSizeQueue) {
   RemoteNotifyArgs producerArgs = {.fn = getEmptyRemoteNotifyFn(),
-                                   .id = {std::byte(0)}};
+                                   .id = getId(0)};
   initRemoteVarDataProducer(std::move(producerArgs));
 
   ConsumerPolicyBuilder policyBuilder;
   RemoteNotifyArgs consumerArgs = {.fn = getEmptyRemoteNotifyFn(),
-                                   .id = {std::byte(1)}};
+                                   .id = getId(1)};
   EXPECT_EQ(createHostVarDataConsumer(std::move(consumerArgs), policyBuilder)
                 .status(),
             pw::OkStatus());
@@ -1493,6 +1500,478 @@ TEST_F(QueueTest, OverwriteFastForwardCalculation) {
   std::iota(expectedData.begin(), expectedData.end(), startValue);
 
   EXPECT_EQ(poppedData, expectedData);
+}
+
+class MockMemoryAccess : public MemoryAccess {
+ public:
+  MOCK_METHOD(void, acquire, (), (override));
+  MOCK_METHOD(void, release, (), (override));
+};
+
+class MemoryAccessTest : public QueueTest {
+ protected:
+  ::testing::StrictMock<MockMemoryAccess> mMockMemoryAccess;
+
+  void verifyAcquireRelease(const std::function<void()> &operation, int line) {
+    ::testing::Sequence s;
+    EXPECT_CALL(mMockMemoryAccess, acquire()).Times(1).InSequence(s);
+    EXPECT_CALL(mMockMemoryAccess, release()).Times(1).InSequence(s);
+    operation();
+    if (!::testing::Mock::VerifyAndClearExpectations(&mMockMemoryAccess)) {
+      PW_LOG_ERROR("Memory access verification failed at line %d", line);
+    }
+  }
+};
+
+TEST_F(MemoryAccessTest, ProducerOperations) {
+  // 1. Producer<int>
+  {
+    std::optional<Producer<int>> producer;
+    verifyAcquireRelease(
+        [&] {
+          AllocatorRegion region = {{base(), size()}, &mAllocator};
+          auto res = Producer<int>::createLocal(
+              region, kBlockCapacity, kBaseMaxBlockCount, kBaseMinBlockCount,
+              mDataNotifier, kEmptyLocalNotifyArgs, &mMockMemoryAccess);
+          ASSERT_EQ(res.status(), pw::OkStatus());
+          producer.emplace(std::move(*res));
+        },
+        __LINE__);
+
+    verifyAcquireRelease([&] { EXPECT_EQ(producer->push(1), pw::OkStatus()); },
+                         __LINE__);
+
+    verifyAcquireRelease([&] { producer->size(); }, __LINE__);
+
+    pw::Result<pw::span<int>> reservation;
+    verifyAcquireRelease([&] { reservation = producer->reserve(1); }, __LINE__);
+    ASSERT_EQ(reservation.status(), pw::OkStatus());
+
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(producer->commit(1), pw::OkStatus()); }, __LINE__);
+
+    ConsumerManager consumerManager = producer->getConsumerManager();
+    ConsumerPolicyBuilder policyBuilder;
+    verifyAcquireRelease(
+        [&] {
+          auto addResult = consumerManager.addConsumer(getId(0), policyBuilder);
+          ASSERT_EQ(addResult.status(), pw::OkStatus());
+        },
+        __LINE__);
+
+    verifyAcquireRelease(
+        [&] {
+          EXPECT_EQ(
+              consumerManager.updateConsumerPolicy(getId(0), policyBuilder),
+              pw::OkStatus());
+        },
+        __LINE__);
+
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(consumerManager.getNumConsumers(), 1); }, __LINE__);
+
+    verifyAcquireRelease(
+        [&] {
+          EXPECT_EQ(consumerManager.pruneConsumers([](auto) { return false; }),
+                    pw::OkStatus());
+        },
+        __LINE__);
+
+    verifyAcquireRelease([&] { producer->stop(); }, __LINE__);
+
+    verifyAcquireRelease([&] { producer.reset(); }, __LINE__);
+  }
+
+  // 2. UntypedProducer
+  {
+    std::optional<UntypedProducer> producer;
+    verifyAcquireRelease(
+        [&] {
+          AllocatorRegion region = {{base(), size()}, &mAllocator};
+          auto res = UntypedProducer::createLocal(
+              region, kBlockCapacity, sizeof(int), alignof(int),
+              kBaseMaxBlockCount, kBaseMinBlockCount, mDataNotifier,
+              kEmptyLocalNotifyArgs, &mMockMemoryAccess);
+          ASSERT_EQ(res.status(), pw::OkStatus());
+          producer.emplace(std::move(*res));
+        },
+        __LINE__);
+
+    int val = 1;
+    verifyAcquireRelease(
+        [&] {
+          EXPECT_RESULT_EQ(producer->push(pw::as_bytes(pw::span(&val, 1))), 1);
+        },
+        __LINE__);
+
+    verifyAcquireRelease([&] { producer->size(); }, __LINE__);
+
+    pw::Result<pw::ByteSpan> reservation;
+    verifyAcquireRelease([&] { reservation = producer->reserve(1); }, __LINE__);
+    ASSERT_EQ(reservation.status(), pw::OkStatus());
+
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(producer->commit(1), pw::OkStatus()); }, __LINE__);
+
+    verifyAcquireRelease([&] { producer->stop(); }, __LINE__);
+
+    verifyAcquireRelease([&] { producer.reset(); }, __LINE__);
+  }
+
+  // 3. VariableDataProducer
+  {
+    std::optional<VariableDataProducer> producer;
+    verifyAcquireRelease(
+        [&] {
+          AllocatorRegion region = {{base(), size()}, &mAllocator};
+          auto res = VariableDataProducer::createLocal(
+              region, kVarDataBlockCapacity, kBaseMaxBlockCount,
+              kBaseMinBlockCount, mDataNotifier, kEmptyLocalNotifyArgs,
+              &mMockMemoryAccess);
+          ASSERT_EQ(res.status(), pw::OkStatus());
+          producer.emplace(std::move(*res));
+        },
+        __LINE__);
+
+    std::vector<std::byte> data(10);
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(producer->push(data), pw::OkStatus()); }, __LINE__);
+
+    verifyAcquireRelease([&] { producer->size(); }, __LINE__);
+
+    pw::Result<pw::ByteSpan> reservation;
+    verifyAcquireRelease([&] { reservation = producer->reserve(10); },
+                         __LINE__);
+    ASSERT_EQ(reservation.status(), pw::OkStatus());
+
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(producer->truncate(5), pw::OkStatus()); }, __LINE__);
+
+    verifyAcquireRelease([&] { EXPECT_EQ(producer->commit(), pw::OkStatus()); },
+                         __LINE__);
+
+    verifyAcquireRelease([&] { producer->stop(); }, __LINE__);
+
+    verifyAcquireRelease([&] { producer.reset(); }, __LINE__);
+  }
+}
+
+TEST_F(MemoryAccessTest, ConsumerOperations) {
+  // 1. Consumer<int>
+  {
+    initLocalProducer(kEmptyLocalNotifyArgs);
+    ConsumerPolicyBuilder policyBuilder;
+    auto descOffset = mProducer->getConsumerManager().addConsumer(
+        getId(0), policyBuilder.setOverwritable());
+    ASSERT_EQ(descOffset.status(), pw::OkStatus());
+
+    std::optional<Consumer<int>> consumer;
+    verifyAcquireRelease(
+        [&] {
+          auto res = Consumer<int>::createLocal(
+              {.base = base(), .size = size()}, mProducer->getQueueOffset(),
+              *descOffset, kEmptyLocalNotifyArgs, &mMockMemoryAccess);
+          ASSERT_EQ(res.status(), pw::OkStatus());
+          consumer.emplace(std::move(*res));
+        },
+        __LINE__);
+
+    // Push data so consumer is not empty
+    EXPECT_EQ(mProducer->push(1), pw::OkStatus());
+
+    verifyAcquireRelease([&] { EXPECT_RESULT_EQ(consumer->size(), 1); },
+                         __LINE__);
+
+    verifyAcquireRelease([&] { EXPECT_RESULT_EQ(consumer->empty(), false); },
+                         __LINE__);
+
+    verifyAcquireRelease(
+        [&] { EXPECT_RESULT_EQ(consumer->isOverwritable(), true); }, __LINE__);
+
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(consumer->peek(1).status(), pw::OkStatus()); },
+        __LINE__);
+
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(consumer->release(1), pw::OkStatus()); }, __LINE__);
+
+    EXPECT_EQ(mProducer->push(2), pw::OkStatus());
+    verifyAcquireRelease([&] { EXPECT_RESULT_EQ(consumer->pop(), 2); },
+                         __LINE__);
+
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(consumer->resync(0), pw::OkStatus()); }, __LINE__);
+
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(consumer->checkState(), pw::OkStatus()); }, __LINE__);
+
+    // disable() does NOT access memory, so no acquire/release expected.
+    consumer->disable();
+
+    // disable() prevents shared memory access, so no acquire/release expected.
+    consumer.reset();
+  }
+
+  // 2. UntypedConsumer
+  {
+    mProducer.reset();
+    mConsumers.clear();
+    // Use UntypedProducer to create the queue
+    auto producer = UntypedProducer::createLocal(
+        {{.base = base(), .size = size()}, .allocator = &mAllocator},
+        kBlockCapacity, sizeof(int), alignof(int), kBaseMaxBlockCount,
+        kBaseMinBlockCount, mDataNotifier, kEmptyLocalNotifyArgs);
+    ASSERT_EQ(producer.status(), pw::OkStatus());
+    mUntypedProducer.emplace(std::move(*producer));
+
+    ConsumerPolicyBuilder policyBuilder;
+    auto descOffset = mUntypedProducer->getConsumerManager().addConsumer(
+        getId(0), policyBuilder);
+    ASSERT_EQ(descOffset.status(), pw::OkStatus());
+
+    std::optional<UntypedConsumer> consumer;
+    verifyAcquireRelease(
+        [&] {
+          auto res = UntypedConsumer::createLocal(
+              {.base = base(), .size = size()},
+              mUntypedProducer->getQueueOffset(), *descOffset,
+              kEmptyLocalNotifyArgs, &mMockMemoryAccess);
+          ASSERT_EQ(res.status(), pw::OkStatus());
+          consumer.emplace(std::move(*res));
+        },
+        __LINE__);
+
+    int val = 1;
+    EXPECT_RESULT_EQ(mUntypedProducer->push(pw::as_bytes(pw::span(&val, 1))),
+                     1);
+
+    verifyAcquireRelease([&] { EXPECT_RESULT_EQ(consumer->size(), 1); },
+                         __LINE__);
+
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(consumer->peek(1).status(), pw::OkStatus()); },
+        __LINE__);
+
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(consumer->release(1), pw::OkStatus()); }, __LINE__);
+
+    verifyAcquireRelease([&] { consumer.reset(); }, __LINE__);
+  }
+
+  // 3. VariableDataConsumer
+  {
+    mUntypedProducer.reset();
+    initLocalVarDataProducer(kEmptyLocalNotifyArgs);
+    ConsumerPolicyBuilder policyBuilder;
+    auto descOffset = mVarDataProducer->getConsumerManager().addConsumer(
+        getId(0), policyBuilder);
+    ASSERT_EQ(descOffset.status(), pw::OkStatus());
+
+    std::optional<VariableDataConsumer> consumer;
+    verifyAcquireRelease(
+        [&] {
+          auto res = VariableDataConsumer::createLocal(
+              {.base = base(), .size = size()},
+              mVarDataProducer->getQueueOffset(), *descOffset,
+              kEmptyLocalNotifyArgs, &mMockMemoryAccess);
+          ASSERT_EQ(res.status(), pw::OkStatus());
+          consumer.emplace(std::move(*res));
+        },
+        __LINE__);
+
+    std::vector<std::byte> data(10);
+    EXPECT_EQ(mVarDataProducer->push(data), pw::OkStatus());
+
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(consumer->size().status(), pw::OkStatus()); },
+        __LINE__);
+
+    verifyAcquireRelease([&] { EXPECT_RESULT_EQ(consumer->getHeadSize(), 10); },
+                         __LINE__);
+
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(consumer->peek().status(), pw::OkStatus()); },
+        __LINE__);
+
+    verifyAcquireRelease(
+        [&] { EXPECT_EQ(consumer->release(), pw::OkStatus()); }, __LINE__);
+
+    verifyAcquireRelease([&] { consumer.reset(); }, __LINE__);
+  }
+}
+
+TEST_F(QueueTest, ConcurrencyStressTest) {
+  // Initialize this before the consumer state so that the producerState is
+  // valid while the consumer instances are being destroyed, as they notify the
+  // producer upon destruction.
+  struct {
+    std::mutex lock;
+    std::condition_variable cv;
+    bool notified = false;
+  } producerState;
+
+  struct ConsumerState {
+    std::mutex lock;
+    std::condition_variable cv;
+    bool notified = false;
+    bool isNoNotify = false;
+    bool isOverwritable = false;
+    std::optional<Consumer<int>> consumer;
+    int lastPopped = -1;
+    int overwriteCount = 0;
+  };
+  ConsumerState consumerStates[6];
+
+  RemoteNotifyFn producerNotifyFn =
+      [&consumerStates](const RemoteEndpointId &id) {
+        int index = id.aidlId.endpointId - 1;
+        if (index >= 0 && index < 6) {
+          std::lock_guard lock(consumerStates[index].lock);
+          consumerStates[index].notified = true;
+          consumerStates[index].cv.notify_one();
+        }
+      };
+
+  RemoteNotifyArgs prodArgs = {.fn = std::move(producerNotifyFn),
+                               .id = getId(0)};
+  initRemoteProducer(std::move(prodArgs));
+
+  auto getConsumerNotifyFn = [&producerState]() -> RemoteNotifyFn {
+    return [&producerState](const RemoteEndpointId & /*id*/) {
+      std::lock_guard<std::mutex> lock(producerState.lock);
+      producerState.notified = true;
+      producerState.cv.notify_one();
+    };
+  };
+
+  for (int i = 0; i < 6; ++i) {
+    ConsumerPolicyBuilder policy;
+    if (i % 2 == 0) {
+      policy.setOverwritable();
+      consumerStates[i].isOverwritable = true;
+    } else {
+      policy.setNonOverwritable();
+    }
+
+    if (i / 2 == 0) {
+      policy.setStreaming();
+    } else if (i / 2 == 1) {
+      policy.setHighWaterMark(kBlockCapacity);
+    } else {
+      policy.setNeverNotify();
+      consumerStates[i].isNoNotify = true;
+    }
+
+    RemoteNotifyArgs consArgs = {.fn = getConsumerNotifyFn(),
+                                 .id = getId(i + 1)};
+    auto maybeConsumer = createRemoteConsumer(std::move(consArgs), policy);
+    ASSERT_EQ(maybeConsumer.status(), pw::OkStatus());
+    consumerStates[i].consumer.emplace(std::move(*maybeConsumer));
+  }
+
+  std::atomic<bool> stopTest = false;
+
+  auto producerThreadFunc = [&]() {
+    int data = 0;
+    while (!stopTest.load(std::memory_order_relaxed)) {
+      if (auto status = mProducer->push(data); !status.ok()) {
+        ASSERT_EQ(status, pw::Status::Unavailable());
+        std::unique_lock<std::mutex> lock(producerState.lock);
+        producerState.cv.wait(lock, [&producerState, &stopTest]() {
+          return producerState.notified ||
+                 stopTest.load(std::memory_order_relaxed);
+        });
+        producerState.notified = false;
+      } else {
+        data++;
+      }
+    }
+    PW_LOG_INFO("Producer thread exiting, push count %d", data);
+  };
+
+  auto popLoop = [](ConsumerState &state) {
+    while (true) {
+      auto result = state.consumer->pop();
+      if (!result.ok()) {
+        if (state.isOverwritable && result.status() == pw::Status::DataLoss()) {
+          state.overwriteCount++;
+          state.lastPopped = -1;
+          continue;
+        }
+        EXPECT_EQ(result.status(), pw::Status::Unavailable());
+        return result.status() == pw::Status::Unavailable();
+      } else if (state.lastPopped == -1) {
+        state.lastPopped = result.value();
+      } else {
+        EXPECT_EQ(result.value(), state.lastPopped + 1);
+        if (result.value() != state.lastPopped + 1) {
+          return false;
+        }
+        state.lastPopped++;
+      }
+    }
+  };
+
+  auto consumerThreadFunc = [&](int index) {
+    auto &state = consumerStates[index];
+    while (!stopTest.load(std::memory_order_relaxed)) {
+      if (state.isNoNotify) {
+        if (!popLoop(state)) {
+          PW_LOG_ERROR(
+              "Consumer thread %d exiting due to error, last popped %d, "
+              "overwrite count %d",
+              index, state.lastPopped, state.overwriteCount);
+          return;
+        }
+        // This consumer will not be notified for new data. Sleep a bit to wait
+        // for the producer to write more data.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      } else {
+        {
+          std::unique_lock<std::mutex> lock(state.lock);
+          state.cv.wait(lock, [&]() {
+            return state.notified || stopTest.load(std::memory_order_relaxed);
+          });
+          state.notified = false;
+        }
+        if (!popLoop(state)) {
+          PW_LOG_ERROR(
+              "Consumer thread %d exiting due to error, last popped %d, "
+              "overwrite count %d",
+              index, state.lastPopped, state.overwriteCount);
+          return;
+        }
+      }
+    }
+    PW_LOG_INFO(
+        "Consumer thread %d exiting, last popped %d, overwrite count %d", index,
+        state.lastPopped, state.overwriteCount);
+  };
+
+  std::vector<std::thread> threads;
+  threads.emplace_back(producerThreadFunc);
+  for (int i = 0; i < 6; ++i) {
+    threads.emplace_back(consumerThreadFunc, i);
+  }
+
+  // Run the test for 5 seconds before signaling all of the threads to exit.
+  std::this_thread::sleep_for(std::chrono::seconds(5));
+  stopTest.store(true, std::memory_order_relaxed);
+
+  {
+    std::lock_guard lock(producerState.lock);
+    producerState.notified = true;
+    producerState.cv.notify_all();
+  }
+  for (int i = 0; i < 6; ++i) {
+    std::lock_guard lock(consumerStates[i].lock);
+    consumerStates[i].notified = true;
+    consumerStates[i].cv.notify_all();
+  }
+
+  for (auto &t : threads) {
+    t.join();
+  }
 }
 
 }  // namespace

@@ -53,6 +53,12 @@ class MemoryAccess {
 };
 
 /**
+ * RAII wrapper for Memory Access. Users on the producer side can use this when
+ * managing the allocator.
+ */
+using ScopedMemoryAccess = internal::ScopedMemoryAccess;
+
+/**
  * Handles data availability notifications on a Queue.
  *
  * The base implementation supports the policies kNever, kHighWaterMark, and
@@ -80,7 +86,7 @@ class DataNotifier {
    * @return true iff the endpoint is active, e.g. core is on and endpoint
    * available.
    */
-  virtual bool isActive(pw::span<const std::byte, 16> /*id*/) {
+  virtual bool isActive(const RemoteEndpointId & /*id*/) {
     return true;
   }
 
@@ -214,25 +220,18 @@ class ConsumerManager {
   /**
    * Allocates and tracks a new consumer descriptor.
    *
-   * @param id The id of the consumer. This may or may not be the same as the
-   * remoteId in the case of remote queues. Must be <= 16 bytes long.
+   * @param id The id of the consumer.
    * @param policyBuilder Builder for the policy to apply to the consumer.
    * @param region [optional] If provided, used to allocate the descriptor. It
    * must outlive the consumer. If not provided, the producer's region is used.
    * @return The offset of the consumer descriptor in shared memory. Used to
    * initialize a Consumer instance.
    */
-  pw::Result<uint32_t> addConsumer(pw::ConstByteSpan id,
+  pw::Result<uint32_t> addConsumer(const RemoteEndpointId &id,
                                    ConsumerPolicyBuilder &policyBuilder,
                                    const AllocatorRegion *region = nullptr) {
-    if (id.size() > internal::kMaxIdSize) {
-      return pw::Status::InvalidArgument();
-    }
-    std::array<std::byte, internal::kMaxIdSize> idArray = {std::byte(0)};
-    std::memcpy(idArray.data(), id.data(),
-                std::min(id.size(), internal::kMaxIdSize));
-    return mProducer->addConsumer(
-        idArray, region ? *region : mProducer->mRegion, policyBuilder.build());
+    return mProducer->addConsumer(id, region ? *region : mProducer->mRegion,
+                                  policyBuilder.build());
   }
 
   /**
@@ -242,12 +241,9 @@ class ConsumerManager {
    * @param policyBuilder Builder for the new policy to apply to the consumer.
    * @return pw::NotFound() if the consumer is not found.
    */
-  pw::Status updateConsumerPolicy(pw::ConstByteSpan id,
+  pw::Status updateConsumerPolicy(const RemoteEndpointId &id,
                                   ConsumerPolicyBuilder &policyBuilder) {
-    std::array<std::byte, internal::kMaxIdSize> idArray = {std::byte(0)};
-    std::memcpy(idArray.data(), id.data(),
-                std::min(id.size(), internal::kMaxIdSize));
-    return mProducer->updateConsumerPolicy(idArray, policyBuilder.build());
+    return mProducer->updateConsumerPolicy(id, policyBuilder.build());
   }
 
   /**
@@ -265,7 +261,7 @@ class ConsumerManager {
    * @return pw::OkStatus() on success.
    */
   pw::Status pruneConsumers(
-      const pw::Function<bool(pw::ConstByteSpan id)> &match) {
+      const pw::Function<bool(const RemoteEndpointId &)> &match) {
     return mProducer->pruneConsumers(match);
   }
 
@@ -330,6 +326,7 @@ class Producer : protected internal::ProducerBase {
     if (notifyArgs.fn == nullptr) {
       return pw::Status::InvalidArgument();
     }
+    ScopedMemoryAccess memAccessScope(memAccess);
     PW_TRY_ASSIGN(internal::QueuePrivate * queuePtr,
                   Base::initQueue(region, blockCapacity * sizeof(ElementType),
                                   sizeof(ElementType), alignof(ElementType),
@@ -355,6 +352,7 @@ class Producer : protected internal::ProducerBase {
     if (!notifyArgs.fn) {
       return pw::Status::InvalidArgument();
     }
+    ScopedMemoryAccess memAccessScope(memAccess);
     PW_TRY_ASSIGN(
         internal::QueuePrivate * queuePtr,
         Base::initQueue(region, blockCapacity * sizeof(ElementType),
@@ -528,6 +526,7 @@ class Consumer : protected internal::ConsumerBase {
     if (!notifyArgs.fn) {
       return pw::Status::InvalidArgument();
     }
+    ScopedMemoryAccess memAccessScope(memAccess);
     PW_TRY_ASSIGN(auto queueAndDesc, checkArgs(region, /*descRegion=*/nullptr,
                                                queueOffset, descOffset));
     Consumer consumer(region, *queueAndDesc.first, *queueAndDesc.second,
@@ -555,6 +554,7 @@ class Consumer : protected internal::ConsumerBase {
     if (!notifyArgs.fn) {
       return pw::Status::InvalidArgument();
     }
+    ScopedMemoryAccess memAccessScope(memAccess);
     auto *regionPtr = descRegion ? &*descRegion : nullptr;
     PW_TRY_ASSIGN(auto queueAndDesc,
                   checkArgs(region, regionPtr, queueOffset, descOffset));
@@ -729,6 +729,7 @@ class VariableDataProducer : protected internal::ProducerBase {
   using Base::getQueueOffset;
   using Base::setMaxBlockCountTarget;
   using Base::setMinBlockCountTarget;
+  using Base::stop;
 
   /**
    * Reserve up-to-count bytes for a variable-size element if there is space.
@@ -887,6 +888,7 @@ class VariableDataConsumer : protected internal::ConsumerBase {
    * there are no elements.
    */
   pw::Status release() {
+    ScopedMemoryAccess memAccessScope(mMemAccess, mMemAccessCnt);
     PW_TRY(releaseNoNotify());
     maybeNotifyOnRead();
     return pw::OkStatus();
